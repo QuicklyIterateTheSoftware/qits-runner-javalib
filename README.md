@@ -230,6 +230,8 @@ domain codec.
   `volume prune` or `container prune`.
 - `successorDns()` (not overridden; default none): the resolvers a successor is started with,
   asked at each rollover — see "Rendering the install script" below.
+- `successorNetworking()` (not overridden; default `successorDns()` and no network): the resolvers
+  and the networks a successor is started with, in one answer per rollover (qits-2775).
 - `teardown()`: one `TeardownItem` — `VOLUME qits-harness-runner-scratch-<id8>`. It carries no
   runner label, so only the item reaches it at decommission. An item whose name does not start with
   `<namePrefix>-` is refused, which is what makes "remove the node's buildkitd" impossible to write
@@ -446,6 +448,16 @@ attempt like any other underivable parameter. An answer that throws is logged an
 a rollover never fails on it. With no resolvers the argv is byte for byte what it was, which is
 what `InstallScriptContractTest` pins; a node whose tunnel went away converges at its next
 rollover.
+
+**A successor can join networks too** (qits-2775). `RunnerDomain.successorNetworking()` answers
+the resolvers and the networks together — the `Supplier<SuccessorNetworking>` the `SelfUpdate`
+constructor takes; its default is `successorDns()` and no network. With no network the successor is
+the `docker run -d` above, byte for byte. With networks it is `createSuccessor` (the same argv, `run
+-d` made `create`), one `docker network connect <network> <id>` per network in order, by the id the
+create printed, then `docker start <id>`: the joins land before its process runs, so it only ever
+sees docker's embedded DNS. A join or start that fails removes the successor, which never ran, and
+the attempt is retried. The successor's own network stays the one it had (on the default bridge,
+none is written), so a joined network is never carried: the next rollover asks again.
 
 ## Rules for changing the protocol
 

@@ -259,6 +259,48 @@ public final class LifecycleArgv {
   }
 
   /**
+   * The same container as {@link #runSuccessor(RunnerIdentity, String, String, String, String,
+   * SelfSpec, List)}, flag for flag, as a {@code docker create} (qits-2775): for a successor that
+   * joins further networks ({@link #joinSuccessor}) before its start ({@link #startSuccessor}).
+   */
+  public static List<String> createSuccessor(
+      RunnerIdentity identity,
+      String dockerBinary,
+      String runnerId,
+      String version,
+      String image,
+      SelfSpec self,
+      List<String> dns) {
+    // The run's own argv, its `run -d` made `create`: the driver's create builder belts the name
+    // more narrowly than a run's, and a runner's name carries its version's dots.
+    List<String> run = runSuccessor(identity, dockerBinary, runnerId, version, image, self, dns);
+    if (run.size() < 3 || !run.get(1).equals("run") || !run.get(2).equals("-d")) {
+      throw new IllegalStateException("a successor's run does not start with `run -d`: " + run);
+    }
+    List<String> create = new ArrayList<>(run.size() - 1);
+    create.add(run.get(0));
+    create.add("create");
+    create.addAll(run.subList(3, run.size()));
+    return List.copyOf(create);
+  }
+
+  /**
+   * Join a created successor to {@code network} before its start (qits-2775), by the id its {@code
+   * docker create} printed: the driver's belt refuses a container name with dots, and a successor's
+   * name carries its version.
+   */
+  public static List<String> joinSuccessor(
+      String dockerBinary, String network, String successorId) {
+    return DockerArgv.networkConnect(
+        dockerBinary, require(NAME, "network", network), require(NAME, "successor id", successorId));
+  }
+
+  /** Start a created successor, by the id its {@code docker create} printed. */
+  public static List<String> startSuccessor(String dockerBinary, String successorId) {
+    return DockerArgv.start(dockerBinary, require(NAME, "successor id", successorId));
+  }
+
+  /**
    * The decommission helper's whole {@code docker run}: the runner's own image (by id — the one
    * this process is running, so no pull and no login), in helper mode through {@code
    * <envPrefix>DECOMMISSION}, with the docker socket, which is all it needs. No restart policy and

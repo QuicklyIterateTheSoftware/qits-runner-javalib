@@ -3,6 +3,7 @@ package eu.wohlben.qits.runner.toolkit;
 import eu.wohlben.qits.runner.protocol.Retire;
 import eu.wohlben.qits.runner.protocol.Upgrade;
 import io.vertx.core.json.JsonArray;
+import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -73,7 +74,7 @@ public final class SelfUpdate {
   private final RegistryLogin login;
   private final BooleanSupplier quiescent;
   private final RunnerImages runnerImages;
-  private final Supplier<List<String>> successorDns;
+  private final Supplier<SuccessorNetworking> networking;
   private final String who;
   private final AtomicBoolean predecessorsSwept = new AtomicBoolean();
   private final ScheduledThreadPoolExecutor executor;
@@ -96,14 +97,24 @@ public final class SelfUpdate {
       RegistryLogin login,
       BooleanSupplier quiescent,
       RunnerImages runnerImages) {
-    this(identity, docker, runnerId, self, settings, login, quiescent, runnerImages, List::of);
+    this(
+        identity,
+        docker,
+        runnerId,
+        self,
+        settings,
+        login,
+        quiescent,
+        runnerImages,
+        () -> SuccessorNetworking.NONE);
   }
 
   /**
-   * @param successorDns the resolvers a successor is started with ({@link
-   *     RunnerDomain#successorDns}), asked afresh each time a successor's argv is built. An answer
-   *     that throws is logged and read as none — a rollover never fails on it; an entry that is
-   *     not an IP literal fails that attempt like any other underivable parameter.
+   * @param networking the resolvers a successor is started with and the networks it joins before
+   *     its start ({@link RunnerDomain#successorNetworking}), asked afresh each time a successor's
+   *     argv is built. An answer that throws is logged and read as none — a rollover never fails on
+   *     it; a resolver that is not an IP literal, or a network name outside docker's charset, fails
+   *     that attempt like any other underivable parameter.
    */
   public SelfUpdate(
       RunnerIdentity identity,
@@ -114,7 +125,7 @@ public final class SelfUpdate {
       RegistryLogin login,
       BooleanSupplier quiescent,
       RunnerImages runnerImages,
-      Supplier<List<String>> successorDns) {
+      Supplier<SuccessorNetworking> networking) {
     this.identity = identity;
     this.docker = docker;
     this.runnerId = runnerId;
@@ -123,7 +134,7 @@ public final class SelfUpdate {
     this.login = login;
     this.quiescent = quiescent;
     this.runnerImages = runnerImages;
-    this.successorDns = successorDns == null ? List::of : successorDns;
+    this.networking = networking == null ? () -> SuccessorNetworking.NONE : networking;
     this.who = identity.logName();
     this.executor =
         new ScheduledThreadPoolExecutor(
@@ -465,6 +476,8 @@ public final class SelfUpdate {
     if (!inspected.ok() || inspected.stdoutTruncated()) {
       return Optional.of("could not inspect its own container: " + inspected.detail());
     }
+    String name = LifecycleArgv.containerName(identity, runnerId, upgrade.version());
+    SuccessorNetworking placement = successorNetworking();
     List<String> argv;
     try {
       String imageId = SelfSpec.imageIdOf(inspected.stdout());
@@ -473,19 +486,29 @@ public final class SelfUpdate {
         return Optional.of("could not inspect its own image: " + image.detail());
       }
       SelfSpec spec = SelfSpec.parse(inspected.stdout(), image.stdout());
+      // No network to join is today's `docker run -d`, byte for byte; with one, a create, the
+      // joins and a start, so the successor's process never runs before its joins (qits-2775).
       argv =
-          LifecycleArgv.runSuccessor(
-              identity,
-              docker.binary(),
-              runnerId,
-              upgrade.version(),
-              upgrade.image(),
-              spec,
-              successorDns());
+          placement.networks().isEmpty()
+              ? LifecycleArgv.runSuccessor(
+                  identity,
+                  docker.binary(),
+                  runnerId,
+                  upgrade.version(),
+                  upgrade.image(),
+                  spec,
+                  placement.dns())
+              : LifecycleArgv.createSuccessor(
+                  identity,
+                  docker.binary(),
+                  runnerId,
+                  upgrade.version(),
+                  upgrade.image(),
+                  spec,
+                  placement.dns());
     } catch (RuntimeException e) {
       return Optional.of("could not derive its successor's parameters: " + e.getMessage());
     }
-    String name = LifecycleArgv.containerName(identity, runnerId, upgrade.version());
     if (executor.isShutdown()) {
       return Optional.empty();
     }
@@ -502,7 +525,20 @@ public final class SelfUpdate {
       synchronized (this) {
         successor = null;
       }
-      return Optional.of("docker run of its successor failed: " + started.detail());
+      return Optional.of(
+          "docker " + (placement.networks().isEmpty() ? "run" : "create")
+              + " of its successor failed: " + started.detail());
+    }
+    if (!placement.networks().isEmpty()) {
+      Optional<String> notStarted = joinAndStart(started.stdout(), placement.networks());
+      if (notStarted.isPresent()) {
+        // It never ran: removed, so no restart policy brings it up behind this runner's back.
+        docker.run(LifecycleArgv.rm(docker.binary(), name));
+        synchronized (this) {
+          successor = null;
+        }
+        return notStarted;
+      }
     }
     synchronized (this) {
       if (successor != null && watch == null) {
@@ -516,21 +552,60 @@ public final class SelfUpdate {
       }
     }
     LOG.infof(
-        "%s started its successor %s on %s; waiting up to %ds for it to take over",
-        who, name, upgrade.image(), settings.successorTimeoutMillis() / 1000);
+        "%s started its successor %s on %s%s; waiting up to %ds for it to take over",
+        who,
+        name,
+        upgrade.image(),
+        placement.networks().isEmpty() ? "" : ", joined to " + placement.networks(),
+        settings.successorTimeoutMillis() / 1000);
+    return Optional.empty();
+  }
+
+  /**
+   * The created successor, by the id {@code docker create} printed: each join in order, then the
+   * start. Empty when it runs, else why not.
+   */
+  private Optional<String> joinAndStart(String createOutput, List<String> networks) {
+    List<String> lines =
+        createOutput == null
+            ? List.of()
+            : createOutput.lines().map(String::strip).filter(l -> !l.isEmpty()).toList();
+    String id = lines.isEmpty() ? "" : lines.getLast();
+    List<List<String>> joins = new ArrayList<>();
+    List<String> start;
+    try {
+      for (String network : networks) {
+        joins.add(LifecycleArgv.joinSuccessor(docker.binary(), network, id));
+      }
+      start = LifecycleArgv.startSuccessor(docker.binary(), id);
+    } catch (RuntimeException e) {
+      return Optional.of("could not join or start its created successor: " + e.getMessage());
+    }
+    for (int i = 0; i < joins.size(); i++) {
+      RunnerDocker.Result joined = docker.run(joins.get(i));
+      if (!joined.ok()) {
+        return Optional.of(
+            "docker could not join its successor to " + networks.get(i) + ": " + joined.detail());
+      }
+    }
+    RunnerDocker.Result started = docker.run(start);
+    if (!started.ok()) {
+      return Optional.of("docker start of its successor failed: " + started.detail());
+    }
     return Optional.empty();
   }
 
   /** The seam's answer for this rollover; one that throws, or answers null, is none. */
-  private List<String> successorDns() {
+  private SuccessorNetworking successorNetworking() {
     try {
-      List<String> dns = successorDns.get();
-      return dns == null ? List.of() : dns;
+      SuccessorNetworking answer = networking.get();
+      return answer == null ? SuccessorNetworking.NONE : answer;
     } catch (RuntimeException e) {
       LOG.warnf(
-          "%s could not decide its successor's resolvers (%s); it starts it with none",
+          "%s could not decide its successor's resolvers and networks (%s); it starts it with"
+              + " none",
           who, e.toString());
-      return List.of();
+      return SuccessorNetworking.NONE;
     }
   }
 

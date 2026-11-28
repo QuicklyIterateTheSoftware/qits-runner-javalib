@@ -112,6 +112,18 @@ public interface RunnerDomain<D extends RunnerMessage> {
     return List.of();
   }
 
+  /**
+   * The resolvers and the networks this runner's successor is started with (qits-2775): what
+   * {@code SelfUpdate} asks, afresh at each rollover, in place of {@link #successorDns}. Override it
+   * to join the successor to a network as well, decided with its resolvers in one answer. The
+   * default is {@link #successorDns} and no network, so a domain that overrides only that one
+   * starts its successor exactly as before. An answer that throws is none. Off the event loop, on
+   * the self-update thread.
+   */
+  default SuccessorNetworking successorNetworking() {
+    return SuccessorNetworking.resolvers(successorDns());
+  }
+
   /** The socket dropped: held items are carried, slots and backlog are zero until the next Ack. */
   default void onSessionLost() {}
 }

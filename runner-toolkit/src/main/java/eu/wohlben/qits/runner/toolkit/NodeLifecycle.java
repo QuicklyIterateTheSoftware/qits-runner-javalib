@@ -82,7 +82,7 @@ interface NodeLifecycle {
             login,
             domain::quiescent,
             images,
-            domain::successorDns);
+            domain::successorNetworking);
     Decommission decommission =
         new Decommission(
             identity, docker, settings.runnerId(), options.self(), settings.stateDir(),

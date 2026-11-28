@@ -184,6 +184,36 @@ class LifecycleArgvTest {
     assertFalse(today.contains("--dns"), today.toString());
   }
 
+  /**
+   * qits-2775: a successor that joins a network is the same container as a create, then one join
+   * per network, then a start.
+   */
+  @Test
+  void aCreatedSuccessorIsTheRunFlagForFlagThenJoinedThenStarted() {
+    SelfSpec self = self(Map.of("k", "v"));
+    List<String> dns = List.of("10.231.2.106", "185.12.64.1");
+    List<String> run = LifecycleArgv.runSuccessor(CI, "docker", "r1", "2", "r/i:2", self, dns);
+    List<String> create =
+        LifecycleArgv.createSuccessor(CI, "docker", "r1", "2", "r/i:2", self, dns);
+
+    assertEquals(List.of("docker", "run", "-d"), run.subList(0, 3));
+    assertEquals(List.of("docker", "create"), create.subList(0, 2));
+    assertEquals(run.subList(3, run.size()), create.subList(2, create.size()));
+    String id = "0123456789ab";
+    assertEquals(
+        List.of("docker", "network", "connect", "qits-private", id),
+        LifecycleArgv.joinSuccessor("docker", "qits-private", id));
+    assertEquals(List.of("docker", "start", id), LifecycleArgv.startSuccessor("docker", id));
+    for (String bad : List.of("evil;rm", "", "-net", "a b")) {
+      assertThrows(
+          IllegalArgumentException.class, () -> LifecycleArgv.joinSuccessor("docker", bad, id), bad);
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> LifecycleArgv.joinSuccessor("docker", "qits-private", bad),
+          bad);
+    }
+  }
+
   @Test
   void aResolverThatIsNotAnIpLiteralIsRefused() {
     for (String bad : List.of("evil;rm", "host.example", "1.2.3.256", "", "100.96.0.1 -v")) {
@@ -499,6 +529,11 @@ class LifecycleArgvTest {
     every.put("rm", LifecycleArgv.rm("docker", "c1"));
     every.put("psProcess", LifecycleArgv.psProcess(id, "docker", "r1"));
     every.put("runSuccessor", LifecycleArgv.runSuccessor(id, "docker", "r1", "2", "r/i:2", self));
+    every.put(
+        "createSuccessor",
+        LifecycleArgv.createSuccessor(id, "docker", "r1", "2", "r/i:2", self, List.of()));
+    every.put("joinSuccessor", LifecycleArgv.joinSuccessor("docker", "qits-private", "c1"));
+    every.put("startSuccessor", LifecycleArgv.startSuccessor("docker", "c1"));
     every.put(
         "runDecommissioner",
         LifecycleArgv.runDecommissioner(

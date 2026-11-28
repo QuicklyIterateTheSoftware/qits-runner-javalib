@@ -284,6 +284,13 @@ class SelfUpdateTest {
   /** Drive one upgrade to its successor's {@code docker run}, and answer that run's argv. */
   private static List<String> successorRun(FakeDocker docker, Supplier<List<String>> dns)
       throws Exception {
+    rollOver(docker, () -> SuccessorNetworking.resolvers(dns.get()), "run");
+    return docker.calls("run").getFirst();
+  }
+
+  /** Drive one upgrade until docker sees {@code verb}, with the domain's answer {@code seam}. */
+  private static void rollOver(FakeDocker docker, Supplier<SuccessorNetworking> seam, String verb)
+      throws Exception {
     runnerContainer(docker);
     RunnerDocker runner = docker(docker);
     SelfUpdate selfUpdate =
@@ -296,15 +303,14 @@ class SelfUpdateTest {
             new RegistryLogin(Toy.IDENTITY, runner, () -> CLIENT),
             () -> true,
             new RunnerImages(Toy.IDENTITY, runner, Optional.of(SELF)),
-            dns);
+            seam);
     try {
       selfUpdate.upgrade(new Upgrade(NEXT, NEXT_IMAGE, null));
       long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
-      while (docker.calls("run").isEmpty() && System.nanoTime() < deadline) {
+      while (docker.calls(verb).isEmpty() && System.nanoTime() < deadline) {
         Thread.sleep(20);
       }
-      assertFalse(docker.calls("run").isEmpty(), () -> "no successor started: " + docker.calls());
-      return docker.calls("run").getFirst();
+      assertFalse(docker.calls(verb).isEmpty(), () -> "no " + verb + " reached: " + docker.calls());
     } finally {
       // Never shutdownNow: an interrupt SIGKILLs only the fake docker's sh, and the children it
       // already forked go on writing the temp dir while JUnit deletes it (qits-2219).
@@ -358,5 +364,70 @@ class SelfUpdateTest {
     assertFalse(run.contains("--dns"), run::toString);
     assertEquals("qits-toy-runner-r1-" + NEXT, run.get(3), "the rollover went ahead");
     assertEquals(NEXT_IMAGE, run.getLast());
+  }
+
+  /** The id {@code docker create} prints for the successor. */
+  private static final String CREATED = "f".repeat(64);
+
+  /**
+   * qits-2775: a seam that names a network makes the successor a create with the seam's resolvers,
+   * joined to each network in order, and only then started: no {@code docker run} at all.
+   */
+  @Test
+  void aSuccessorThatJoinsANetworkIsCreatedJoinedThenStarted(@TempDir Path dir) throws Exception {
+    FakeDocker docker = new FakeDocker(dir);
+    docker.answer("create", 0, CREATED + "\n", "");
+    AtomicInteger asked = new AtomicInteger();
+    rollOver(
+        docker,
+        () -> {
+          asked.incrementAndGet();
+          return new SuccessorNetworking(
+              List.of("10.231.2.106", "185.12.64.1"), List.of("qits-private"));
+        },
+        "start");
+
+    String name = "qits-toy-runner-r1-" + NEXT;
+    List<List<String>> calls = docker.calls();
+    List<String> create = docker.calls("create").getFirst();
+    List<String> join = List.of("network", "connect", "qits-private", CREATED);
+    List<String> start = List.of("start", CREATED);
+    assertEquals(
+        List.of(
+            "create", "--name", name, "--restart", "unless-stopped", "--dns", "10.231.2.106",
+            "--dns", "185.12.64.1"),
+        create.subList(0, 9),
+        create::toString);
+    assertEquals(NEXT_IMAGE, create.getLast());
+    assertFalse(create.contains("--network"), "its own network stays the default bridge");
+    assertTrue(
+        calls.indexOf(create) < calls.indexOf(join) && calls.indexOf(join) < calls.indexOf(start),
+        calls::toString);
+    assertTrue(docker.calls("run").isEmpty(), calls::toString);
+    assertEquals(1, asked.get(), "asked once, when the successor's argv is built");
+  }
+
+  /** A join docker refuses removes the successor, which never started. */
+  @Test
+  void aRefusedJoinRemovesTheSuccessorUnstarted(@TempDir Path dir) throws Exception {
+    FakeDocker docker = new FakeDocker(dir);
+    docker.answer("create", 0, CREATED + "\n", "");
+    docker.answer("network-connect", 1, "", "Error: No such network: qits-private");
+    String name = "qits-toy-runner-r1-" + NEXT;
+    rollOver(
+        docker,
+        () -> new SuccessorNetworking(List.of("10.231.2.106", "1.1.1.1"), List.of("qits-private")),
+        "network");
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+    List<String> rm = List.of("rm", "-f", name);
+    while (docker.calls().stream().filter(rm::equals).count() < 2
+        && System.nanoTime() < deadline) {
+      Thread.sleep(20);
+    }
+
+    List<List<String>> calls = docker.calls();
+    assertTrue(
+        calls.stream().filter(rm::equals).count() >= 2, "the leftover rm, then this one: " + calls);
+    assertTrue(docker.calls("start").isEmpty(), calls::toString);
   }
 }

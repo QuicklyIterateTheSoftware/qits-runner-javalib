@@ -55,7 +55,7 @@
              scope only, since an embedder supplies its own host's. Released calvers, moved only by
              the maintenance dependencies bump — never by hand. -->
         <qits.pact-consumer.version>2026.1106.507</qits.pact-consumer.version>
-        <qits.idp-golden-masters.version>2026.1127.193523</qits.idp-golden-masters.version>
+        <qits.idp-golden-masters.version>2026.1202.215958</qits.idp-golden-masters.version>
         <qits.observability-golden-masters.version>2026.1126.34016</qits.observability-golden-masters.version>
         <qits.workspaces-golden-masters.version>2026.1126.230805</qits.workspaces-golden-masters.version>
         <qits.projects-golden-masters.version>2026.1201.221321</qits.projects-golden-masters.version>

@@ -58,7 +58,7 @@
         <qits.idp-golden-masters.version>2026.1202.215958</qits.idp-golden-masters.version>
         <qits.observability-golden-masters.version>2026.1126.34016</qits.observability-golden-masters.version>
         <qits.workspaces-golden-masters.version>2026.1126.230805</qits.workspaces-golden-masters.version>
-        <qits.projects-golden-masters.version>2026.1206.74635</qits.projects-golden-masters.version>
+        <qits.projects-golden-masters.version>2026.1206.233755</qits.projects-golden-masters.version>
 
         <!-- Passed by the maven-library release recipe (-Dqits.maven.repository.url=...); a plain
              developer build resolves off this public default. -->

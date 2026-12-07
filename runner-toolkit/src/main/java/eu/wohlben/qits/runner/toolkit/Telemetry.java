@@ -2,18 +2,11 @@ package eu.wohlben.qits.runner.toolkit;
 
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
-import io.vertx.core.buffer.Buffer;
 import java.io.PrintWriter;
 import java.io.StringWriter;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.IllegalFormatException;
 import java.util.Locale;
 import java.util.Map;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import java.util.logging.Handler;
@@ -48,7 +41,9 @@ import org.jboss.logging.Logger;
  * <p>Every line is bucketed under the runner's own {@link RunnerIdentity#serviceName()} — the
  * resource's {@code service.name}, so {@code _service/<serviceName>} — which {@link RunnerLauncher}
  * puts in the resource. This is the runner's own log and nothing else: a workload's telemetry is not
- * the toolkit's to ship.
+ * the toolkit's to ship. Records about the node — docker events, kernel lines — go to a bucket of
+ * their own through {@link RunnerSession#nodeRecords}, on the same endpoint, client and queue rules
+ * ({@link OtlpShipper}, qits-3206).
  */
 public final class Telemetry extends Handler {
 
@@ -74,19 +69,11 @@ public final class Telemetry extends Handler {
   private final String who;
   private final Http http;
   private final String endpoint;
-  private final Map<String, String> resource;
   private final String scopeVersion;
   private final Settings settings;
   private final LongSupplier nowNanos;
-
-  private final ArrayBlockingQueue<OtlpLogs.Entry> queue;
-  private final AtomicLong dropped = new AtomicLong();
-  private final AtomicBoolean inFlight = new AtomicBoolean();
-  private final AtomicBoolean failing = new AtomicBoolean();
+  private final OtlpShipper shipper;
   private final SimpleFormatter julFormatter = new SimpleFormatter();
-
-  private volatile Supplier<Future<String>> token;
-  private volatile long timer = -1;
 
   /**
    * @param endpoint the OTLP endpoint, {@link #LOGS_PATH} appended to it; null exports nothing
@@ -106,11 +93,12 @@ public final class Telemetry extends Handler {
     this.who = who;
     this.http = http;
     this.endpoint = endpoint;
-    this.resource = Map.copyOf(resource);
     this.scopeVersion = scopeVersion;
     this.settings = settings;
     this.nowNanos = nowNanos;
-    this.queue = new ArrayBlockingQueue<>(Math.max(1, settings.capacity()));
+    this.shipper =
+        new OtlpShipper(
+            vertx, http, endpoint, resource, scopeVersion, settings, nowNanos, new LogVoice(who));
     setLevel(Level.INFO);
   }
 
@@ -121,44 +109,22 @@ public final class Telemetry extends Handler {
   }
 
   public boolean enabled() {
-    return endpoint != null;
+    return shipper.enabled();
   }
 
   /** Where lines are posted, or null. */
   public String url() {
-    return endpoint == null ? null : endpoint + LOGS_PATH;
+    return shipper.url();
   }
 
   /** Begin sending, with the runner's bearer. Idempotent; a no-op when {@link #enabled()} is not. */
-  public synchronized void start(Supplier<Future<String>> token) {
-    if (!enabled() || timer >= 0) {
-      return;
-    }
-    this.token = token;
-    timer = vertx.setPeriodic(settings.intervalMillis(), id -> send());
-    LOG.infof("%s ships its log to %s", who, url());
+  public void start(Supplier<Future<String>> token) {
+    shipper.start(token);
   }
 
   /** Stop the timer and send what is queued, waiting at most {@code waitMillis} for it. */
   public void stop(long waitMillis) {
-    long t;
-    synchronized (this) {
-      t = timer;
-      timer = -1;
-    }
-    if (t >= 0) {
-      vertx.cancelTimer(t);
-    }
-    if (token == null) {
-      return;
-    }
-    try {
-      send().toCompletionStage().toCompletableFuture().get(waitMillis, TimeUnit.MILLISECONDS);
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
-    } catch (Exception lastWordsLost) {
-      // The process is on its way out; the container's own log still has every line.
-    }
+    shipper.stop(waitMillis);
   }
 
   @Override
@@ -166,18 +132,13 @@ public final class Telemetry extends Handler {
     if (!enabled() || record == null || !isLoggable(record)) {
       return;
     }
-    OtlpLogs.Entry entry =
+    shipper.offer(
         new OtlpLogs.Entry(
             record.getInstant().getEpochSecond() * 1_000_000_000L + record.getInstant().getNano(),
             OtlpLogs.severityNumber(record.getLevel().intValue()),
             severityText(record.getLevel()),
             body(record),
-            record.getLoggerName());
-    while (!queue.offer(entry)) {
-      if (queue.poll() != null) {
-        dropped.incrementAndGet();
-      }
-    }
+            record.getLoggerName()));
   }
 
   /**
@@ -185,62 +146,49 @@ public final class Telemetry extends Handler {
    * that batch is answered (or dropped); never fails.
    */
   Future<Void> send() {
-    Supplier<Future<String>> bearer = token;
-    if (bearer == null || !inFlight.compareAndSet(false, true)) {
-      return Future.succeededFuture();
-    }
-    List<OtlpLogs.Entry> batch = new ArrayList<>();
-    long lost = dropped.getAndSet(0);
-    if (lost > 0) {
-      batch.add(
-          new OtlpLogs.Entry(
-              nowNanos.getAsLong(),
-              OtlpLogs.severityNumber(Level.WARNING.intValue()),
-              "WARN",
-              who + " telemetry dropped " + lost + " log line(s): the queue was full",
-              Telemetry.class.getName()));
-    }
-    queue.drainTo(batch, settings.batch() - batch.size());
-    if (batch.isEmpty()) {
-      inFlight.set(false);
-      return Future.succeededFuture();
-    }
-    byte[] body = OtlpLogs.encode(resource, SCOPE, scopeVersion, batch);
-    return bearer
-        .get()
-        .compose(
-            bearerToken ->
-                http.post(
-                    url(),
-                    Map.of(
-                        "Content-Type", "application/x-protobuf",
-                        "Authorization", "Bearer " + bearerToken),
-                    Buffer.buffer(body)))
-        .transform(
-            answered -> {
-              inFlight.set(false);
-              String problem =
-                  answered.failed()
-                      ? String.valueOf(answered.cause().getMessage())
-                      : answered.result().status() / 100 == 2
-                          ? null
-                          : "the collector answered " + answered.result().status();
-              report(problem, batch.size());
-              if (problem == null && queue.size() >= settings.batch()) {
-                vertx.runOnContext(v -> send());
-              }
-              return Future.succeededFuture();
-            });
+    return shipper.send();
   }
 
-  /** One line when shipping starts failing and one when it recovers — never one per batch. */
-  private void report(String problem, int lines) {
-    if (problem != null && failing.compareAndSet(false, true)) {
+  /**
+   * A shipper of node records under {@code resource}, to this telemetry's endpoint with its
+   * settings, clock and client — or {@link NodeShipper#OFF} when this telemetry ships nothing. Not
+   * started: the caller hands it the bearer ({@link NodeShippers}).
+   */
+  NodeRecords nodeShipper(String serviceName, Map<String, String> resource) {
+    if (!enabled()) {
+      return NodeShipper.OFF;
+    }
+    return new NodeShipper(
+        vertx, who, serviceName, http, endpoint, resource, scopeVersion, settings, nowNanos);
+  }
+
+  /** The runner log's own words, exactly as they were before the core was shared (qits-3206). */
+  private record LogVoice(String who) implements OtlpShipper.Voice {
+    @Override
+    public void started(String url) {
+      LOG.infof("%s ships its log to %s", who, url);
+    }
+
+    @Override
+    public void failing(int count, String url, String problem) {
       LOG.warnf(
           "%s could not ship %d log line(s) to %s: %s; dropping them until it can",
-          who, lines, url(), problem);
-    } else if (problem == null && failing.compareAndSet(true, false)) {
-      LOG.infof("%s ships its log to %s again", who, url());
+          who, count, url, problem);
+    }
+
+    @Override
+    public void recovered(String url) {
+      LOG.infof("%s ships its log to %s again", who, url);
+    }
+
+    @Override
+    public OtlpLogs.Entry dropped(long count, long nowNanos) {
+      return new OtlpLogs.Entry(
+          nowNanos,
+          OtlpLogs.severityNumber(Level.WARNING.intValue()),
+          "WARN",
+          who + " telemetry dropped " + count + " log line(s): the queue was full",
+          Telemetry.class.getName());
     }
   }
 
@@ -252,7 +200,12 @@ public final class Telemetry extends Handler {
       record.getThrown().printStackTrace(new PrintWriter(trace));
       body.append('\n').append(trace);
     }
-    return body.length() <= MAX_BODY ? body.toString() : body.substring(0, MAX_BODY) + "…";
+    return cut(body.toString());
+  }
+
+  /** A body longer than {@link #MAX_BODY} keeps its head and says it was cut. */
+  static String cut(String body) {
+    return body.length() <= MAX_BODY ? body : body.substring(0, MAX_BODY) + "…";
   }
 
   /**

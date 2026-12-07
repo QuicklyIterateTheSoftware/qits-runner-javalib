@@ -83,6 +83,7 @@ public final class RunnerRuntime<D extends RunnerMessage> implements ControlSock
   private final RunnerDomain<D> domain;
   private final HostFacts host;
   private final Telemetry telemetry;
+  private final NodeShippers nodeShippers;
   private final NodeLifecycle lifecycle;
   private final RunnerDocker docker;
   private final RegistryLogin registry;
@@ -227,6 +228,7 @@ public final class RunnerRuntime<D extends RunnerMessage> implements ControlSock
     this.domain = domain;
     this.host = host;
     this.telemetry = telemetry;
+    this.nodeShippers = new NodeShippers(identity, telemetry, host);
     this.docker = RunnerDocker.of(identity, settings);
     this.registry = new RegistryLogin(identity, docker, () -> client);
     this.lifecycle =
@@ -266,6 +268,7 @@ public final class RunnerRuntime<D extends RunnerMessage> implements ControlSock
       bearer = minted;
       // The log export needs the bearer, so it begins here; what was logged before waited for it.
       telemetry.start(minted::token);
+      nodeShippers.start(minted::token);
       socket =
           new ControlSocket<>(
               vertx, who, client.socketUrl(), minted::token, settings.timing(), codec, this);
@@ -289,6 +292,8 @@ public final class RunnerRuntime<D extends RunnerMessage> implements ControlSock
       // After the pool has stopped: a frame still parked behind an Ack is released into a pool
       // that rejects it, so it is dropped rather than handled by a runner on its way out.
       ackHandled.release();
+      // The node records first, so a line they log about their last batch still reaches the log's.
+      nodeShippers.stop(TELEMETRY_LAST_WORDS_MILLIS);
       telemetry.stop(TELEMETRY_LAST_WORDS_MILLIS);
       http.close();
     }
@@ -839,6 +844,11 @@ public final class RunnerRuntime<D extends RunnerMessage> implements ControlSock
             new IllegalStateException(who + " is not registered yet"));
       }
       return b.token().toCompletionStage();
+    }
+
+    @Override
+    public NodeRecords nodeRecords(String serviceName, Map<String, String> resource) {
+      return nodeShippers.get(serviceName, resource);
     }
   }
 }

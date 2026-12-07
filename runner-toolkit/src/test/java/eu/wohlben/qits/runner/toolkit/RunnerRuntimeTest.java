@@ -824,6 +824,70 @@ class RunnerRuntimeTest {
         OtlpDecode.decode(host.telemetryBodies.getFirst()).lines().getFirst().body());
   }
 
+  /**
+   * qits-3206: a node-record shipper asked for before the runner has its bearer is started with the
+   * one the runtime dials with, and one asked for afterwards starts at once — each under its own
+   * {@code service.name}, never the runner's.
+   */
+  @Test
+  void nodeRecordShippersAreStartedWithTheBearerItDialsWith() throws Exception {
+    telemetry =
+        new Telemetry(
+            vertx,
+            Toy.IDENTITY.logName(),
+            new Http(vertx, 5_000),
+            host.base() + FakeRunnerHost.OTEL_PATH,
+            Map.of("service.name", Toy.IDENTITY.serviceName()),
+            "test",
+            new Telemetry.Settings(100, 50, 50),
+            () -> 1L);
+    ackWith(1, 0);
+    runner =
+        new RunnerRuntime<>(
+            vertx,
+            Toy.IDENTITY,
+            settings("t", 10_000),
+            domain,
+            new HostFacts(true, "amd64", "linux"),
+            telemetry,
+            new RunnerRuntime.NodeOptions(
+                self,
+                selfUpdateSettings,
+                new Decommission.Settings(200, 20, 2),
+                housekeepingSettings,
+                clock));
+    runner
+        .session()
+        .nodeRecords("qits-target-early", Map.of())
+        .ship(new NodeRecord(1L, NodeRecord.Level.INFO, "before the bearer", Map.of()));
+    exit = CompletableFuture.supplyAsync(runner::run);
+    host.await(Hello.class);
+    runner
+        .session()
+        .nodeRecords("qits-target-late", Map.of())
+        .ship(new NodeRecord(1L, NodeRecord.Level.WARN, "after the bearer", Map.of()));
+
+    awaitTrue(
+        () ->
+            bucketBodies("qits-target-early").contains("before the bearer")
+                && bucketBodies("qits-target-late").contains("after the bearer"));
+    assertTrue(
+        host.telemetryAuthorizations.stream().allMatch("Bearer runner-access-token"::equals),
+        host.telemetryAuthorizations::toString);
+  }
+
+  /** Every body the collector received under {@code service.name=<bucket>}. */
+  private List<String> bucketBodies(String bucket) {
+    List<String> bodies = new ArrayList<>();
+    for (byte[] body : List.copyOf(host.telemetryBodies)) {
+      OtlpDecode.Request request = OtlpDecode.decode(body);
+      if (bucket.equals(request.resource().get("service.name"))) {
+        request.lines().forEach(line -> bodies.add(line.body()));
+      }
+    }
+    return bodies;
+  }
+
   // ---- self-update ------------------------------------------------------------------------------
 
   private static final String NEXT = "2026.999.1";

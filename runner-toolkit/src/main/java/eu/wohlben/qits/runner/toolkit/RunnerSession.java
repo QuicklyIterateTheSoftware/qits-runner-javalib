@@ -4,6 +4,7 @@ import eu.wohlben.qits.containers.driver.ContainersDriver;
 import eu.wohlben.qits.runner.protocol.RunnerMessage;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletionStage;
 import java.util.function.Supplier;
 
@@ -32,6 +33,8 @@ public final class RunnerSession {
     boolean quarantined();
 
     CompletionStage<String> bearer();
+
+    NodeRecords nodeRecords(String serviceName, Map<String, String> resource);
   }
 
   private final RunnerIdentity identity;
@@ -123,5 +126,30 @@ public final class RunnerSession {
   /** The runner's access token — the cached one, or a fresh mint. Never logged, never stored. */
   public Supplier<CompletionStage<String>> bearer() {
     return ops::bearer;
+  }
+
+  /**
+   * A shipper of {@link NodeRecord}s into a bucket of their own (qits-3206): records about the node
+   * — a docker container event, a kernel OOM line — rather than lines of the runner's own log. They
+   * are posted to the runner's telemetry endpoint with the runner's bearer, under the OTLP resource
+   * {@code service.name=<serviceName>}, {@code service.version=<the runner's version>}, {@code
+   * host.arch}, {@code os.type}, and then {@code resource}'s entries in order — so qits-observability
+   * files them under {@code _service/<serviceName>}, never under the runner's own {@link
+   * RunnerIdentity#serviceName()}.
+   *
+   * <p>Records shipped before the runner has its bearer wait in a bounded queue, as its own log
+   * lines do, and the runtime flushes every shipper when it stops. When the runner's telemetry is
+   * off (no endpoint) the answer ships nothing. The same {@code serviceName} answers the same
+   * instance.
+   *
+   * @param serviceName {@code [a-z0-9][a-z0-9-]{0,99}}, and not the runner's own service name
+   * @param resource further resource attributes; may be empty or null, may not set one of the four
+   *     above
+   * @throws IllegalArgumentException for a service name outside that shape or the runner's own, a
+   *     resource that sets one of the four, or a service name already asked for with a different
+   *     resource
+   */
+  public NodeRecords nodeRecords(String serviceName, Map<String, String> resource) {
+    return ops.nodeRecords(serviceName, resource);
   }
 }

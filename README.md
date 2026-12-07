@@ -147,7 +147,7 @@ An embedder writes four things and is handed the rest:
 |---|---|
 | one `RunnerIdentity` (twelve values: kind, env prefix, label root, name prefix, image repository, default state dir, register path, service name, version, capability version, vocabulary, work-label suffix) | every label, container, volume and variable name derived from it, and the constructor belts that refuse a shared one |
 | a sealed `XxxMessage extends RunnerMessage`, its `DomainCodec`, a `RunnerVocabulary` | `RunnerCodec`: the ten lifecycle frames, close 1008 `RUNNER_DELETED`, `WireMaps`, `RunnerBinaryVersion` |
-| a `RunnerDomain<D>` | the `RunnerRuntime` loop and a `RunnerSession`: `send`, `taken`/`released`, `held`, `quarantined`, `driver()`, `own()`, `registry()`, `bearer()`, `stateDir()` |
+| a `RunnerDomain<D>` | the `RunnerRuntime` loop and a `RunnerSession`: `send`, `taken`/`released`, `held`, `quarantined`, `driver()`, `own()`, `registry()`, `bearer()`, `stateDir()`, `nodeRecords()` |
 | a `main` calling `RunnerLauncher.main` | `health`, `<prefix>PRINT_VERSION`, the decommission helper mode, settings parsed from the environment, the exit codes |
 
 Never provided: anything on the server's side — its runner registry, socket endpoint, quarantine
@@ -262,9 +262,12 @@ suite gets the same fixtures:
   does), the control socket and the log collector, each scriptable (`script`, `send`, `await`,
   `closeSocket`, `tokenStatus`, …).
 - `FakeDocker(dir)` — a shell script the production process seam forks as docker. It records every
-  argv, answers from files (`answer`, `answerFor`, `hang`) or from a small state model of labelled
-  containers and volumes (`containers()`, `volumes()`), and gives two tenants of one node a binary
-  each (`binaryFor`, `callsBy`).
+  argv, answers from files (`answer`, `answerFor`, `hang`, `holdOpen`) or from a small state model
+  of labelled containers and volumes (`containers()`, `volumes()`), and gives two tenants of one
+  node a binary each (`binaryFor`, `callsBy`). An attached `run --rm` answers under a key of its
+  own, `run-rm`, so a probe is scripted apart from the `run -d` of the same image, and leaves no
+  container in the model; `holdOpen` keeps a scripted stream such as `docker events` open after its
+  lines.
 - `new RunnerRuntime<>(vertx, identity, settings, domain, host, Telemetry.off(),
   new RunnerRuntime.NodeOptions(Optional.of(selfId), selfUpdateSettings, decommissionSettings,
   housekeepingSettings, clock))` — the runtime with a container the suite names and the node's
@@ -405,6 +408,30 @@ CI's builder volume is already spelled `qits-ci-runner-buildkitd-state` (`BuildP
 with the prefix. `qits-buildkitd-state`, without it, belongs to qits-containers' own platform
 builder — a different volume the CI runner never touches.
 
+## Node records (qits-3206)
+
+The runner's own log goes to `_service/<serviceName>` (`Telemetry`). A domain that reports on its
+node — the system runner's docker events and kernel OOM/segfault lines — ships those to a bucket of
+their own through the session:
+
+    NodeRecords target =
+        session.nodeRecords("qits-target-" + targetId, Map.of("qits.target.id", targetId));
+    target.ship(new NodeRecord(epochNanos, NodeRecord.Level.WARN, "oom-kill …", attributes));
+
+The OTLP resource is `service.name=<serviceName>`, `service.version` (the runner's version),
+`host.arch`, `os.type`, then the caller's entries; a record's `attributes` follow it as record
+attributes, in order. A service name is `[a-z0-9][a-z0-9-]{0,99}`, never the runner's own, and the
+resource may not set one of the four keys above. The same name answers the same shipper. It posts
+to the runner's telemetry URL with the runner's bearer, and the log's rules hold: `ship` never
+blocks or throws, the queue is bounded and drops its oldest (the count is shipped as one WARN
+record), one request is in flight, a failed batch is dropped, and the runner log says once when
+"node record(s)" of that service name stop shipping and once when they recover. Records shipped
+before the runner has a bearer wait for it; the runtime flushes every shipper when it stops. With
+telemetry off the shipper drops everything.
+
+`NodeRecord.Level` is `INFO` or `WARN` and nothing else: qits-observability files every ERROR
+record as an error issue, and what the node did is not a fault of the runner's.
+
 ## Rendering the install script (a server)
 
 A runner is installed by one pasted line: it downloads a script the server renders and pipes it
@@ -437,6 +464,21 @@ OOM kills. The install script renders it for that kind only (every other kind's 
 byte what it was), and `runSuccessor` adds it when the predecessor's binds and mounts have nothing
 at `/qits/host-cgroup`, so a target installed earlier gains it at its next self-update without a
 reinstall. The decommission helper never gets it: it needs the socket only.
+
+**The kernel log is a kind's opt-in too, and the host's** (qits-3206). A runner whose roots are
+listed in `KnownRunnerNamespaces.KERNEL_LOG_READERS` (`RunnerIdentity.readsKernelLog()`) — today
+only `SYSTEM` — reads `/dev/kmsg`, which takes `--device /dev/kmsg:/dev/kmsg:r --cap-add SYSLOG`
+(`LifecycleArgv.KERNEL_LOG_DEVICE`, `KERNEL_LOG_CAPABILITY`), right after the cgroup bind. Unlike the
+bind these depend on the node: `docker run --device /dev/kmsg` fails outright where the device does
+not exist (an LXC node, often), and a runner start must never fail on it. So the install script adds
+the two flags only when `[ -c /dev/kmsg ]` on the host it runs on, and `runSuccessor` adds them when
+the running container has the device (`SelfSpec.kernelLog()`, read off `HostConfig.Devices`) or a
+probe just said the node can give it. The probe runs once per rollover attempt, after the pull, only
+for an opted-in kind whose container lacks the device: `docker run --rm --network none` with the two
+flags and `<envPrefix>PRINT_VERSION=true` on the successor's image (`LifecycleArgv.kernelLogProbe`,
+the toolkit's one `--rm`). Exit 0 gives the successor the flags; anything else — a refusal, the
+docker deadline, no docker — starts it without them and says why in one INFO line. Every other
+kind's script and argv are byte for byte what they were.
 
 **The successor's resolvers are decided, never inherited** (qits-2090). `SelfSpec` does not read
 `HostConfig.Dns`; instead `runSuccessor` writes one `--dns <ip>` per entry of the list the runner

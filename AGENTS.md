@@ -31,7 +31,9 @@ through `RunnerToolkitPact.VIA`; this module only ships the rows, the drives thr
 runner. Never add a `contracts.pacts` entry to `release.yml`, and never call
 `compareOrWritePactFile()` from its own suite. A change to what `Bearer`, `Telemetry` or
 `Registration` sends is a change to every embedder's pact: keep the drives and rows in step, and
-expect each daemon's pact file to move on its next bump.
+expect each daemon's pact file to move on its next bump. Node records
+(`RunnerSession.nodeRecords`, qits-3206) are the same log-export call under another
+`service.name`; they add no feature.
 
 **`runner-protocol` is framework-free and dependency-free, forever.** Plain records, plain
 constructors, no annotations. `maven-enforcer-plugin` fails the build the moment a compile- or
@@ -48,7 +50,9 @@ container into every embedder. Configuration arrives through constructors
 
 **Every docker call goes through the driver's process seam, under a deadline.** `runner-toolkit`
 embeds `eu.wohlben.qits:qits-containers-driver`; it never forks `docker` itself. Every argv the
-driver builds is a pure function, asserted element by element. `--rm` appears nowhere.
+driver builds is a pure function, asserted element by element. `--rm` appears nowhere but in
+`LifecycleArgv.kernelLogProbe` (qits-3206), an attached one-shot whose whole answer is its exit
+code; `LifecycleArgvTest` holds every other verb to none.
 
 ## Testing
 
@@ -77,6 +81,15 @@ Test names are sentences describing the behaviour
    `capabilityVersion`, never a base constant.
 6. **Release this repository, then bump the dependency in each embedder** and handle the new case
    there. This repo is the protocol's only author; the published jar is what enforces it.
+
+## Opt-ins of a runner kind's own container
+
+A kind gains something on its own `docker run` by joining a list in `KnownRunnerNamespaces`
+(`HOST_CGROUP_READERS`, `KERNEL_LOG_READERS`), never by default. The install template renders it
+through a placeholder that is empty for every other kind — their scripts stay byte for byte what
+they were — and `LifecycleArgv.runSuccessor` adds it at the same place, so
+`InstallScriptContractTest` still compares the two element for element. Anything a node may lack
+(`/dev/kmsg`) is asked of the host, never assumed: a runner start must not fail on it.
 
 ## Untrusted input
 

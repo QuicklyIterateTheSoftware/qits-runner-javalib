@@ -42,6 +42,12 @@ import java.util.regex.Pattern;
  * for every other identity nothing at all, not even a line, so their scripts render byte for byte
  * as they did before.
  *
+ * <p><b>A second is conditional on the host as well.</b> {@code {{KERNEL_LOG}}} renders, for an
+ * identity that {@linkplain RunnerIdentity#readsKernelLog() reads the kernel log}, a block that adds
+ * {@code --device} {@link RunnerIdentity#KERNEL_LOG_DEVICE} and {@code --cap-add} {@link
+ * RunnerIdentity#KERNEL_LOG_CAPABILITY} after the binds only when {@code [ -c /dev/kmsg ]} on the
+ * host ({@link #KERNEL_LOG_BLOCK}), and for every other identity nothing at all.
+ *
  * <p><b>Every value lands inside single quotes</b> — in the line, and in the script's own
  * assignment — and in an argument of {@code docker}, so each is held to a charset that is literal
  * in all of them: no quote, backslash, whitespace, {@code $} or brace. A value outside it is refused
@@ -113,6 +119,31 @@ public final class InstallScript {
           RunnerSettings.DOCKER_TIMEOUT,
           RunnerSettings.PULL_TIMEOUT,
           RunnerSettings.ROLLOVER_TIMEOUT);
+
+  /**
+   * {@code {{KERNEL_LOG}}} for a kind that {@linkplain RunnerIdentity#readsKernelLog() reads the
+   * kernel log} (qits-3206). It sits inside the {@code set --} that collects the run's arguments, so
+   * it opens with an empty line — ending that {@code set --} right after the binds — then adds the
+   * two flags only when the host the script runs on has the device, and reopens the {@code set --}
+   * for the environment that follows. The device test is the host's, at install time: {@code docker
+   * run --device /dev/kmsg} fails outright on a node without it (an LXC container, often), and an
+   * install must not.
+   */
+  static final String KERNEL_LOG_BLOCK =
+      "\n"
+          + "  # This kind reads the node's kernel log, where the node has one: docker run --device"
+          + " fails\n"
+          + "  # outright on a host without it, and a runner start must not.\n"
+          + "  if [ -c "
+          + RunnerIdentity.KERNEL_LOG
+          + " ]; then\n"
+          + "    set -- \"$@\" --device "
+          + RunnerIdentity.KERNEL_LOG_DEVICE
+          + " --cap-add "
+          + RunnerIdentity.KERNEL_LOG_CAPABILITY
+          + "\n"
+          + "  fi\n"
+          + "  set -- \"$@\" \\\n";
 
   private static final String TEXT = load();
 
@@ -264,6 +295,7 @@ public final class InstallScript {
     // A whole continuation line or nothing: an empty line would end the `set --` it sits in.
     String hostCgroup = "    -v " + RunnerIdentity.HOST_CGROUP_BIND + " \\\n";
     script = fill(script, "HOST_CGROUP", identity.readsHostCgroup() ? hostCgroup : "");
+    script = fill(script, "KERNEL_LOG", identity.readsKernelLog() ? KERNEL_LOG_BLOCK : "");
     if (script.contains("{{")) {
       throw new IllegalStateException(TEMPLATE + " has a placeholder nothing fills");
     }

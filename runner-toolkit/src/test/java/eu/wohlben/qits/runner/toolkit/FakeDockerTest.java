@@ -150,4 +150,68 @@ class FakeDockerTest {
     assertEquals(List.of("scripted"), driver.listByLabels(Map.of("qits.toy.runner", "r1"), T));
     assertEquals(List.of("specific"), driver.listByLabels(Map.of("qits.toy.runner", "r9"), T));
   }
+
+  /**
+   * qits-3206: an attached {@code run --rm} is scripted apart from a detached {@code run -d} of the
+   * same image, falls back to the {@code run} answers when it has none of its own, and never leaves
+   * a container in the model.
+   */
+  @Test
+  void aRunRmIsScriptedApartFromARunDAndLeavesNoContainer() throws Exception {
+    FakeDocker docker = new FakeDocker(dir);
+    RunnerDocker runner = new RunnerDocker(Toy.IDENTITY, docker.binary(), T);
+    String b = docker.binary();
+
+    RunnerDocker.Result probe = runner.run(List.of(b, "run", "--rm", "--network", "none", "img:1"));
+    assertEquals(0, probe.exitCode(), "the model answers an attached run with 0");
+    assertEquals(Map.of(), docker.containers(), "and leaves nothing behind");
+
+    docker.answerFor("run", "img:1", 0, "c-from-run\n", "");
+    assertEquals(
+        "c-from-run",
+        runner.run(List.of(b, "run", "--rm", "img:1")).stdout().strip(),
+        "with no answer of its own it answers as any run of that image does");
+
+    docker.answerFor("run-rm", "img:1", 125, "", "no /dev/kmsg here");
+    RunnerDocker.Result refused = runner.run(List.of(b, "run", "--rm", "img:1"));
+    assertEquals(125, refused.exitCode());
+    assertEquals("no /dev/kmsg here", refused.detail());
+    assertEquals(
+        "c-from-run",
+        runner.run(List.of(b, "run", "-d", "--name", "c", "img:1")).stdout().strip(),
+        "the detached run keeps its own answer");
+  }
+
+  /**
+   * An open stream, such as {@code docker events}: the scripted lines arrive at once, and the call
+   * stays open for the hold, then ends with its code.
+   */
+  @Test
+  void aHeldAnswerPrintsItsLinesAndStaysOpen() throws Exception {
+    FakeDocker docker = new FakeDocker(dir);
+    docker.answer("events", 0, "{\"status\":\"oom\"}\n{\"status\":\"die\"}\n", "")
+        .holdOpen("events", 30);
+    Process events =
+        new ProcessBuilder(docker.binary(), "events", "--format", "{{json .}}").start();
+    try (java.io.BufferedReader out =
+        new java.io.BufferedReader(
+            new java.io.InputStreamReader(
+                events.getInputStream(), java.nio.charset.StandardCharsets.UTF_8))) {
+      assertEquals("{\"status\":\"oom\"}", out.readLine());
+      assertEquals("{\"status\":\"die\"}", out.readLine());
+      assertFalse(
+          events.waitFor(300, java.util.concurrent.TimeUnit.MILLISECONDS),
+          "the stream stays open after its lines");
+    } finally {
+      events.descendants().forEach(ProcessHandle::destroyForcibly);
+      events.destroyForcibly().waitFor();
+    }
+
+    FakeDocker ending = new FakeDocker(dir.resolve("ending"));
+    ending.answer("events", 0, "{\"status\":\"start\"}\n", "");
+    RunnerDocker.Result ended =
+        new RunnerDocker(Toy.IDENTITY, ending.binary(), T)
+            .run(List.of(ending.binary(), "events"));
+    assertEquals("{\"status\":\"start\"}", ended.stdout().strip(), "without a hold it ends");
+  }
 }

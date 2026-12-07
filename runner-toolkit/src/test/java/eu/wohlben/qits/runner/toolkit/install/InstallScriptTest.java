@@ -98,7 +98,7 @@ class InstallScriptTest {
     for (String placeholder :
         List.of(
             "IMAGE", "ENV_PREFIX", "NAME_PREFIX", "LABEL_ROOT", "STATE_DIR", "PAGE", "TUNING",
-            "HOST_CGROUP")) {
+            "HOST_CGROUP", "KERNEL_LOG")) {
       String marker = "{{" + placeholder + "}}";
       assertTrue(template.contains(marker), marker);
       String without = template.replace(marker, "x");
@@ -311,6 +311,8 @@ class InstallScriptTest {
         system.contains(
             "    -v \"$volume:/var/lib/qits-system-runner\" \\\n"
                 + "    -v /sys/fs/cgroup:/qits/host-cgroup:ro \\\n"
+                // qits-3206's kernel-log block sits between the bind and the environment.
+                + InstallScript.KERNEL_LOG_BLOCK
                 + "    -e \"QITS_SYSTEM_RUNNER_ID=$QITS_SYSTEM_RUNNER_ID\" \\\n"),
         system);
     assertEquals(1, occurrences(system, "/sys/fs/cgroup"), system);
@@ -330,6 +332,52 @@ class InstallScriptTest {
                   + "ID="),
           script);
     }
+  }
+
+  /**
+   * qits-3206: the system runner — and only it — gets a block, right after its binds, that adds the
+   * kernel-log device and capability only when the host running the script has the device. Every
+   * other kind's script is byte for byte what it rendered before the opt-in existed (the hashes are
+   * of the scripts rendered from the template at 2026.1207.71005).
+   */
+  @Test
+  void onlyTheSystemRunnerAsksTheHostForItsKernelLog(@TempDir Path dir) throws Exception {
+    String system = InstallScript.script(SYSTEM, SYSTEM_PAGE, REGISTRY);
+    assertTrue(
+        system.contains(
+            "    -v /sys/fs/cgroup:/qits/host-cgroup:ro \\\n"
+                + "\n"
+                + "  # This kind reads the node's kernel log, where the node has one: docker run"
+                + " --device fails\n"
+                + "  # outright on a host without it, and a runner start must not.\n"
+                + "  if [ -c /dev/kmsg ]; then\n"
+                + "    set -- \"$@\" --device /dev/kmsg:/dev/kmsg:r --cap-add SYSLOG\n"
+                + "  fi\n"
+                + "  set -- \"$@\" \\\n"
+                + "    -e \"QITS_SYSTEM_RUNNER_ID=$QITS_SYSTEM_RUNNER_ID\" \\\n"),
+        system);
+    assertEquals(1, occurrences(system, "[ -c /dev/kmsg ]"), system);
+    Path file = dir.resolve("system-install.sh");
+    Files.writeString(file, system);
+    assertParses(file);
+
+    assertEquals(
+        "ab67123cbe5794822e4380dc2da50ffde0561030eaf20433fb893fc5f34fa83d",
+        sha256(InstallScript.script(HARNESS, HARNESS_PAGE, REGISTRY)));
+    assertEquals(
+        "afa53e3220d10a96a8dae53886ba418fecd501c9dae1d20a94ef15e920bb7e14",
+        sha256(InstallScript.script(WORKSPACES, WORKSPACES_PAGE, REGISTRY)));
+    for (RunnerIdentity other : List.of(HARNESS, WORKSPACES)) {
+      String script = InstallScript.script(other, HARNESS_PAGE, REGISTRY);
+      assertFalse(script.contains("kmsg") || script.contains("SYSLOG"), script);
+    }
+  }
+
+  private static String sha256(String text) throws Exception {
+    return java.util.HexFormat.of()
+        .formatHex(
+            java.security.MessageDigest.getInstance("SHA-256")
+                .digest(text.getBytes(StandardCharsets.UTF_8)));
   }
 
   @Test

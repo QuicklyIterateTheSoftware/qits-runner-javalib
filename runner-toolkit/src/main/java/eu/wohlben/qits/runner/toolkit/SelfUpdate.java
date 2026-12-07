@@ -486,6 +486,9 @@ public final class SelfUpdate {
         return Optional.of("could not inspect its own image: " + image.detail());
       }
       SelfSpec spec = SelfSpec.parse(inspected.stdout(), image.stdout());
+      // Asked only when it can change the argv: an opted-in kind whose container lacks the device.
+      boolean nodeGivesKernelLog =
+          identity.readsKernelLog() && !spec.kernelLog() && nodeGivesKernelLog(upgrade.image());
       // No network to join is today's `docker run -d`, byte for byte; with one, a create, the
       // joins and a start, so the successor's process never runs before its joins (qits-2775).
       argv =
@@ -497,7 +500,8 @@ public final class SelfUpdate {
                   upgrade.version(),
                   upgrade.image(),
                   spec,
-                  placement.dns())
+                  placement.dns(),
+                  nodeGivesKernelLog)
               : LifecycleArgv.createSuccessor(
                   identity,
                   docker.binary(),
@@ -505,7 +509,8 @@ public final class SelfUpdate {
                   upgrade.version(),
                   upgrade.image(),
                   spec,
-                  placement.dns());
+                  placement.dns(),
+                  nodeGivesKernelLog);
     } catch (RuntimeException e) {
       return Optional.of("could not derive its successor's parameters: " + e.getMessage());
     }
@@ -559,6 +564,45 @@ public final class SelfUpdate {
         placement.networks().isEmpty() ? "" : ", joined to " + placement.networks(),
         settings.successorTimeoutMillis() / 1000);
     return Optional.empty();
+  }
+
+  /**
+   * Whether this node can hand the successor its kernel log (qits-3206): one {@link
+   * LifecycleArgv#kernelLogProbe} of the pulled image, under the ordinary docker deadline. Anything
+   * but exit 0 — docker refusing the device on a node without {@code /dev/kmsg}, a timeout, no
+   * docker binary — is no, said in one line, and the successor starts without the device: the
+   * kernel log is something a target can do without, a rollover is not.
+   */
+  private boolean nodeGivesKernelLog(String image) {
+    RunnerDocker.Result probed;
+    try {
+      probed = docker.run(LifecycleArgv.kernelLogProbe(identity, docker.binary(), image));
+    } catch (RuntimeException e) {
+      probed = new RunnerDocker.Result(-1, "", e.toString(), false, false);
+    }
+    if (probed.ok()) {
+      LOG.infof(
+          "%s's node gives its kernel log: its successor starts with --device %s",
+          who, LifecycleArgv.KERNEL_LOG_DEVICE);
+      return true;
+    }
+    LOG.infof(
+        "%s's node gives no kernel log (%s); its successor starts without %s",
+        who, brief(probed), LifecycleArgv.KERNEL_LOG);
+    return false;
+  }
+
+  /** docker's first line, and not much of it: the reason, not its whole stderr. */
+  private static String brief(RunnerDocker.Result probed) {
+    String detail = probed.detail();
+    String first =
+        detail == null
+            ? ""
+            : detail.lines().map(String::strip).filter(l -> !l.isEmpty()).findFirst().orElse("");
+    if (first.isEmpty()) {
+      return "docker exited " + probed.exitCode();
+    }
+    return first.length() <= 200 ? first : first.substring(0, 200) + "…";
   }
 
   /**

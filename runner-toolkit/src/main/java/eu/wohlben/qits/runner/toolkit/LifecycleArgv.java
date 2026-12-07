@@ -29,7 +29,8 @@ import java.util.regex.Pattern;
  * the checked values over; the library belts them again on the way out, its own way.
  *
  * <p><b>What is not here, on purpose.</b> No {@code --rm}: a self-removing container races the
- * diagnosis. No {@code name=} filter: docker matches it as a substring, so it could select a
+ * diagnosis — with one exception, {@link #kernelLogProbe}, whose whole diagnosis is its exit code
+ * and stderr, answered by the attached run itself (qits-3206). No {@code name=} filter: docker matches it as a substring, so it could select a
  * neighbour's container; every listing is an exact {@code label=} filter. No {@code -f} on {@code
  * image rm} and no {@code -a} on a prune: docker refusing an image a container still uses is the
  * belt that keeps a co-located runner's stopped containers safe. No {@code system}, {@code volume}
@@ -52,6 +53,15 @@ public final class LifecycleArgv {
 
   /** The bind itself — {@link RunnerIdentity#HOST_CGROUP_BIND}. */
   public static final String HOST_CGROUP_BIND = RunnerIdentity.HOST_CGROUP_BIND;
+
+  /** The node's kernel log — {@link RunnerIdentity#KERNEL_LOG}. */
+  public static final String KERNEL_LOG = RunnerIdentity.KERNEL_LOG;
+
+  /** {@code --device}'s value for it — {@link RunnerIdentity#KERNEL_LOG_DEVICE}. */
+  public static final String KERNEL_LOG_DEVICE = RunnerIdentity.KERNEL_LOG_DEVICE;
+
+  /** {@code --cap-add}'s value for it — {@link RunnerIdentity#KERNEL_LOG_CAPABILITY}. */
+  public static final String KERNEL_LOG_CAPABILITY = RunnerIdentity.KERNEL_LOG_CAPABILITY;
 
   /** Set on the decommission helper, to the runner id it removes: {@code <envPrefix>DECOMMISSION}. */
   public static final String DECOMMISSION = RunnerLauncher.DECOMMISSION;
@@ -172,6 +182,13 @@ public final class LifecycleArgv {
    *       {@link #HOST_CGROUP_BIND} after the carried binds when no carried bind or mount already
    *       lands on {@link #HOST_CGROUP} — so a target installed before qits-1818 gains it at its
    *       next self-update, with no reinstall, and one that has it is not given it twice.
+   *   <li>A runner that {@linkplain RunnerIdentity#readsKernelLog() reads the kernel log} gets
+   *       {@code --device} {@link #KERNEL_LOG_DEVICE} and {@code --cap-add} {@link
+   *       #KERNEL_LOG_CAPABILITY} right after that, but only where the node has the device: when
+   *       the running container was handed it ({@link SelfSpec#kernelLog()}) or {@code
+   *       nodeGivesKernelLog} says a probe just showed the node can ({@link #kernelLogProbe}). A
+   *       node without it fails {@code docker run --device} outright, and a successor that cannot
+   *       start is a rollover that never finishes (qits-3206).
    *   <li>The network is carried only when it is not docker's default bridge.
    *   <li>The resolvers are never carried: {@code dns} is the list the runner decided for this
    *       rollover ({@code SelfUpdate}'s successor-DNS seam, {@link RunnerDomain#successorDns}),
@@ -193,7 +210,8 @@ public final class LifecycleArgv {
       String version,
       String image,
       SelfSpec self,
-      List<String> dns) {
+      List<String> dns,
+      boolean nodeGivesKernelLog) {
     // Today's belts, in today's order, before anything is handed over; the image's runs last.
     HostRunSpec.Builder run =
         HostRunSpec.detached(containerName(identity, runnerId, version), image);
@@ -228,6 +246,10 @@ public final class LifecycleArgv {
     if (identity.readsHostCgroup() && !landsAt(self, HOST_CGROUP)) {
       run.volume(HOST_CGROUP_BIND);
     }
+    if (identity.readsKernelLog() && (self.kernelLog() || nodeGivesKernelLog)) {
+      run.device(KERNEL_LOG_DEVICE);
+      run.capAdd(KERNEL_LOG_CAPABILITY);
+    }
     for (String mount : self.mounts()) {
       run.mount(oneLine("mount", mount));
     }
@@ -242,6 +264,21 @@ public final class LifecycleArgv {
     }
     requireImage(image);
     return HostRunArgv.render(dockerBinary, run.build());
+  }
+
+  /**
+   * {@link #runSuccessor(RunnerIdentity, String, String, String, String, SelfSpec, List, boolean)}
+   * with no probe of the node's kernel log: the device only when the running container has it.
+   */
+  public static List<String> runSuccessor(
+      RunnerIdentity identity,
+      String dockerBinary,
+      String runnerId,
+      String version,
+      String image,
+      SelfSpec self,
+      List<String> dns) {
+    return runSuccessor(identity, dockerBinary, runnerId, version, image, self, dns, false);
   }
 
   /**
@@ -271,9 +308,28 @@ public final class LifecycleArgv {
       String image,
       SelfSpec self,
       List<String> dns) {
+    return createSuccessor(identity, dockerBinary, runnerId, version, image, self, dns, false);
+  }
+
+  /**
+   * {@link #createSuccessor(RunnerIdentity, String, String, String, String, SelfSpec, List)}, with
+   * the kernel log as {@link #runSuccessor(RunnerIdentity, String, String, String, String, SelfSpec,
+   * List, boolean)} decides it.
+   */
+  public static List<String> createSuccessor(
+      RunnerIdentity identity,
+      String dockerBinary,
+      String runnerId,
+      String version,
+      String image,
+      SelfSpec self,
+      List<String> dns,
+      boolean nodeGivesKernelLog) {
     // The run's own argv, its `run -d` made `create`: the driver's create builder belts the name
     // more narrowly than a run's, and a runner's name carries its version's dots.
-    List<String> run = runSuccessor(identity, dockerBinary, runnerId, version, image, self, dns);
+    List<String> run =
+        runSuccessor(
+            identity, dockerBinary, runnerId, version, image, self, dns, nodeGivesKernelLog);
     if (run.size() < 3 || !run.get(1).equals("run") || !run.get(2).equals("-d")) {
       throw new IllegalStateException("a successor's run does not start with `run -d`: " + run);
     }
@@ -282,6 +338,29 @@ public final class LifecycleArgv {
     create.add("create");
     create.addAll(run.subList(3, run.size()));
     return List.copyOf(create);
+  }
+
+  /**
+   * Whether this node can hand a container its kernel log (qits-3206): the successor's image, run
+   * once with exactly the two flags a successor would get, in its version-printing mode ({@code
+   * <envPrefix>PRINT_VERSION=true} — prints the version, exits 0, dials nothing), on no network.
+   * Exit 0 is yes; docker's refusal of the device or the capability is no, with its reason on
+   * stderr.
+   *
+   * <p><b>The one {@code --rm} here</b>, rendered by the driver's {@link HostRunArgv}, which
+   * sanctions it for exactly this kind of one-shot probe: the answer is the attached run's own exit
+   * code and stderr, so nothing is left to diagnose afterwards, and a detached probe would be one
+   * more container for the runner to remember to remove.
+   */
+  public static List<String> kernelLogProbe(
+      RunnerIdentity identity, String dockerBinary, String image) {
+    HostRunSpec.Builder probe =
+        HostRunSpec.removed(requireImage(image))
+            .network("none")
+            .device(KERNEL_LOG_DEVICE)
+            .capAdd(KERNEL_LOG_CAPABILITY)
+            .env(identity.env(RunnerSettings.PRINT_VERSION), "true");
+    return HostRunArgv.render(dockerBinary, probe.build());
   }
 
   /**

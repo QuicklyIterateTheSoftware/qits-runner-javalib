@@ -45,6 +45,10 @@ import java.util.Set;
  * @param mounts {@code HostConfig.Mounts}, rendered as {@code --mount} values
  * @param restart the restart policy as {@code --restart} spells it
  * @param network {@code HostConfig.NetworkMode}
+ * @param kernelLog whether {@code HostConfig.Devices} holds an entry whose {@code PathOnHost} is
+ *     {@link RunnerIdentity#KERNEL_LOG} — the running container was handed the node's kernel log, so
+ *     the node has one (qits-3206). Devices are otherwise not carried: this is the one a runner kind
+ *     can opt into, and {@link LifecycleArgv#runSuccessor} writes it afresh.
  */
 public record SelfSpec(
     String id,
@@ -54,7 +58,21 @@ public record SelfSpec(
     List<String> binds,
     List<String> mounts,
     String restart,
-    String network) {
+    String network,
+    boolean kernelLog) {
+
+  /** A container without the kernel log — every one before qits-3206, and every other kind's. */
+  public SelfSpec(
+      String id,
+      String image,
+      Map<String, String> env,
+      Map<String, String> labels,
+      List<String> binds,
+      List<String> mounts,
+      String restart,
+      String network) {
+    this(id, image, env, labels, binds, mounts, restart, network, false);
+  }
 
   /**
    * Parse {@link LifecycleArgv#inspectSelf}'s answer, subtracting {@link LifecycleArgv#imageConfig}'s.
@@ -106,7 +124,22 @@ public record SelfSpec(
         List.copyOf(strings(hostConfig == null ? null : hostConfig.getJsonArray("Binds"))),
         List.copyOf(mounts),
         restart(hostConfig == null ? null : hostConfig.getJsonObject("RestartPolicy")),
-        hostConfig == null ? "" : hostConfig.getString("NetworkMode", ""));
+        hostConfig == null ? "" : hostConfig.getString("NetworkMode", ""),
+        hasKernelLog(hostConfig == null ? null : hostConfig.getValue("Devices")));
+  }
+
+  /** Whether one of {@code HostConfig.Devices} maps the host's {@link RunnerIdentity#KERNEL_LOG}. */
+  private static boolean hasKernelLog(Object devices) {
+    if (!(devices instanceof JsonArray list)) {
+      return false;
+    }
+    for (Object item : list) {
+      if (item instanceof JsonObject device
+          && RunnerIdentity.KERNEL_LOG.equals(device.getValue("PathOnHost"))) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**

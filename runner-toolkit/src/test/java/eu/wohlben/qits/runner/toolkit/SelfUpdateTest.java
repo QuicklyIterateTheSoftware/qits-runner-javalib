@@ -430,4 +430,236 @@ class SelfUpdateTest {
         calls.stream().filter(rm::equals).count() >= 2, "the leftover rm, then this one: " + calls);
     assertTrue(docker.calls("start").isEmpty(), calls::toString);
   }
+
+  // ---- the kernel log (qits-3206) ----------------------------------------------------------------
+
+  private static final String SYSTEM_IMAGE = "registry.example:5000/qits/qits-system-runner:" + NEXT;
+
+  /** A system-shaped runner's own container, its {@code HostConfig.Devices} as given (or absent). */
+  private static void systemContainer(FakeDocker docker, JsonArray devices) throws Exception {
+    JsonObject hostConfig =
+        new JsonObject()
+            .put(
+                "Binds",
+                List.of(
+                    "/var/run/docker.sock:/var/run/docker.sock",
+                    "qits-system-runner-state-r1:/var/lib/qits-system-runner",
+                    "/sys/fs/cgroup:/qits/host-cgroup:ro"))
+            .put("RestartPolicy", Map.of("Name", "unless-stopped"))
+            .put("NetworkMode", "default");
+    if (devices != null) {
+      hostConfig.put("Devices", devices);
+    }
+    docker.answerFor(
+        "inspect",
+        SELF,
+        0,
+        new JsonArray()
+                .add(
+                    new JsonObject()
+                        .put("Id", SELF + "0".repeat(52))
+                        .put("Image", "sha256:old")
+                        .put(
+                            "Config",
+                            new JsonObject()
+                                .put("Env", List.of("QITS_SYSTEM_RUNNER_ID=r1"))
+                                .put("Labels", Map.of("qits.system.runner.process", "r1")))
+                        .put("HostConfig", hostConfig))
+                .encode()
+            + "\n",
+        "");
+    docker.answerFor(
+        "image-inspect",
+        "sha256:old",
+        0,
+        new JsonArray().add(new JsonObject().put("Id", "sha256:old")).encode() + "\n",
+        "");
+    docker.answer("pull", 0, "", "");
+  }
+
+  /** Roll a system-shaped runner over until its successor's {@code run -d}; answer that argv. */
+  private static List<String> systemSuccessor(FakeDocker docker, Duration deadline)
+      throws Exception {
+    RunnerDocker runner = new RunnerDocker(Shapes.SYSTEM, docker.binary(), deadline);
+    SelfUpdate selfUpdate =
+        new SelfUpdate(
+            Shapes.SYSTEM,
+            runner,
+            "r1",
+            Optional.of(SELF),
+            FAST,
+            new RegistryLogin(Shapes.SYSTEM, runner, () -> CLIENT),
+            () -> true,
+            new RunnerImages(Shapes.SYSTEM, runner, Optional.of(SELF)));
+    try {
+      selfUpdate.upgrade(new Upgrade(NEXT, SYSTEM_IMAGE, null));
+      long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+      while (detachedRuns(docker).isEmpty() && System.nanoTime() < until) {
+        Thread.sleep(20);
+      }
+      assertFalse(detachedRuns(docker).isEmpty(), () -> "no successor: " + docker.calls());
+      return detachedRuns(docker).getFirst();
+    } finally {
+      selfUpdate.shutdown();
+      assertTrue(
+          selfUpdate.awaitTermination(TimeUnit.SECONDS.toNanos(15)),
+          "the self-update thread finished its docker call");
+    }
+  }
+
+  private static List<List<String>> detachedRuns(FakeDocker docker) {
+    return docker.calls("run").stream().filter(c -> c.get(1).equals("-d")).toList();
+  }
+
+  private static List<List<String>> probes(FakeDocker docker) {
+    return docker.calls("run").stream().filter(c -> c.get(1).equals("--rm")).toList();
+  }
+
+  private static final List<String> PROBE =
+      List.of(
+          "run", "--rm", "--network", "none", "--device", "/dev/kmsg:/dev/kmsg:r", "--cap-add",
+          "SYSLOG", "-e", "QITS_SYSTEM_RUNNER_PRINT_VERSION=true", SYSTEM_IMAGE);
+
+  private static final List<String> KERNEL_LOG_FLAGS =
+      List.of("--device", "/dev/kmsg:/dev/kmsg:r", "--cap-add", "SYSLOG");
+
+  /** Where the two flags sit in a system successor: right after the host-cgroup bind. */
+  private static void assertFlagsAfterTheCgroupBind(List<String> run) {
+    int bind = run.indexOf("/sys/fs/cgroup:/qits/host-cgroup:ro");
+    assertTrue(bind > 0, run::toString);
+    assertEquals(KERNEL_LOG_FLAGS, run.subList(bind + 1, bind + 5), run::toString);
+  }
+
+  /** The successor's image, probed on a node that has the device: its successor gets it. */
+  @Test
+  void aProbeThatRunsGivesTheSuccessorTheKernelLog(@TempDir Path dir) throws Exception {
+    FakeDocker docker = new FakeDocker(dir);
+    systemContainer(docker, null);
+    // Nothing scripted for the probe: the fake's state model answers an attached run --rm with 0.
+
+    List<String> run = systemSuccessor(docker, Duration.ofSeconds(10));
+
+    assertEquals(List.of(PROBE), probes(docker), "probed once, with the pulled image");
+    List<List<String>> calls =
+        docker.calls().stream().map(FakeDocker::withoutConfig).toList();
+    int pulled = calls.indexOf(docker.calls("pull").getFirst());
+    assertTrue(
+        pulled >= 0 && pulled < calls.indexOf(PROBE) && calls.indexOf(PROBE) < calls.indexOf(run),
+        "pull, probe, successor: " + calls);
+    assertFlagsAfterTheCgroupBind(run);
+    assertTrue(
+        docker.containers().keySet().stream().noneMatch(n -> n.startsWith("fake-")),
+        "the probe left no container: " + docker.containers());
+  }
+
+  /**
+   * A node docker refuses the device on — an LXC container without {@code /dev/kmsg} — rolls over
+   * all the same, without it, and says why in one line.
+   */
+  @Test
+  void aRefusedProbeStartsTheSuccessorWithoutTheKernelLogAndSaysWhy(@TempDir Path dir)
+      throws Exception {
+    FakeDocker docker = new FakeDocker(dir);
+    systemContainer(docker, new JsonArray());
+    docker.answer(
+        "run-rm",
+        125,
+        "",
+        "docker: Error response from daemon: error gathering device information while adding"
+            + " custom device \"/dev/kmsg\": no such file or directory.\n"
+            + "See 'docker run --help'.\n");
+    List<String> said = captureSelfUpdateLines();
+
+    List<String> run;
+    try {
+      run = systemSuccessor(docker, Duration.ofSeconds(10));
+    } finally {
+      releaseSelfUpdateLines();
+    }
+
+    assertEquals(List.of(PROBE), probes(docker));
+    assertFalse(run.contains("--device") || run.contains("--cap-add"), run::toString);
+    assertEquals(SYSTEM_IMAGE, run.getLast());
+    assertTrue(
+        said.contains(
+            "targets-runner's node gives no kernel log (docker: Error response from daemon: error"
+                + " gathering device information while adding custom device \"/dev/kmsg\": no such"
+                + " file or directory.); its successor starts without /dev/kmsg"),
+        said::toString);
+  }
+
+  /** A probe that outlives the docker deadline is a no, and delays the rollover by that much only. */
+  @Test
+  void aProbeThatHangsIsANoAtTheDockerDeadline(@TempDir Path dir) throws Exception {
+    FakeDocker docker = new FakeDocker(dir);
+    systemContainer(docker, null);
+    docker.hang("run-rm", 3);
+
+    List<String> run = systemSuccessor(docker, Duration.ofSeconds(1));
+
+    assertEquals(List.of(PROBE), probes(docker));
+    assertFalse(run.contains("--device"), run::toString);
+    // The fake's sleep outlives the killed sh by up to two seconds; it writes nothing.
+  }
+
+  /** A container that already has the device hands it on: no probe at all. */
+  @Test
+  void aContainerThatHasTheKernelLogIsNotProbedAndHandsItOn(@TempDir Path dir) throws Exception {
+    FakeDocker docker = new FakeDocker(dir);
+    systemContainer(
+        docker,
+        new JsonArray()
+            .add(
+                new JsonObject()
+                    .put("PathOnHost", "/dev/kmsg")
+                    .put("PathInContainer", "/dev/kmsg")
+                    .put("CgroupPermissions", "r")));
+    docker.answer("run-rm", 125, "", "a probe was not expected");
+
+    List<String> run = systemSuccessor(docker, Duration.ofSeconds(10));
+
+    assertEquals(List.of(), probes(docker), docker.calls()::toString);
+    assertFlagsAfterTheCgroupBind(run);
+  }
+
+  /** A kind that does not read the kernel log never probes, whatever docker would answer. */
+  @Test
+  void aKindThatDoesNotReadTheKernelLogNeverProbes(@TempDir Path dir) throws Exception {
+    FakeDocker docker = new FakeDocker(dir);
+    List<String> run = successorRun(docker, List::of);
+
+    assertEquals(List.of(), probes(docker), docker.calls()::toString);
+    assertFalse(run.contains("--device"), run::toString);
+  }
+
+  /** The lines {@link SelfUpdate} logs while it is attached to that logger. */
+  private static final class Lines extends java.util.logging.Handler {
+    final List<String> said = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+
+    @Override
+    public void publish(java.util.logging.LogRecord record) {
+      said.add(
+          record instanceof org.jboss.logmanager.ExtLogRecord ext
+              ? ext.getFormattedMessage()
+              : record.getMessage());
+    }
+
+    @Override
+    public void flush() {}
+
+    @Override
+    public void close() {}
+  }
+
+  private final Lines selfUpdateLines = new Lines();
+
+  /** Every line {@link SelfUpdate} logs from now on, until {@link #releaseSelfUpdateLines}. */
+  private List<String> captureSelfUpdateLines() {
+    java.util.logging.Logger.getLogger(SelfUpdate.class.getName()).addHandler(selfUpdateLines);
+    return selfUpdateLines.said;
+  }
+
+  private void releaseSelfUpdateLines() {
+    java.util.logging.Logger.getLogger(SelfUpdate.class.getName()).removeHandler(selfUpdateLines);
+  }
 }

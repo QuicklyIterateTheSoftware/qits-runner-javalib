@@ -296,6 +296,136 @@ class LifecycleArgvTest {
         "the decommission helper needs the socket only: " + helper);
   }
 
+  private static final List<String> SYSTEM_BINDS =
+      List.of(
+          "/var/run/docker.sock:/var/run/docker.sock",
+          "qits-system-runner-state-3f2a9c1e:/var/lib/qits-system-runner");
+
+  /**
+   * qits-3206: a runner that reads the kernel log gets the device and the capability right after
+   * the host-cgroup bind — but only where the node has the device: its running container has it,
+   * or a probe just said so. Otherwise its argv is exactly what it was.
+   */
+  @Test
+  void aKernelLogReadingSuccessorGetsTheDeviceOnlyWhereTheNodeHasOne() {
+    List<String> mounts = List.of("type=volume,source=x,target=/x");
+    SelfSpec without = systemSelf(SYSTEM_BINDS, mounts);
+    SelfSpec with = systemSelf(SYSTEM_BINDS, mounts, true);
+    List<String> plain =
+        List.of(
+            "docker", "run", "-d", "--name", "qits-system-runner-r1-2", "--restart",
+            "unless-stopped", "--label", "qits.system.runner.process=r1", "--label",
+            "qits.system.runner.version=2", "-v", "/var/run/docker.sock:/var/run/docker.sock", "-v",
+            "qits-system-runner-state-3f2a9c1e:/var/lib/qits-system-runner", "-v",
+            "/sys/fs/cgroup:/qits/host-cgroup:ro", "--mount", "type=volume,source=x,target=/x",
+            "r/i:2");
+    List<String> withDevice =
+        List.of(
+            "docker", "run", "-d", "--name", "qits-system-runner-r1-2", "--restart",
+            "unless-stopped", "--label", "qits.system.runner.process=r1", "--label",
+            "qits.system.runner.version=2", "-v", "/var/run/docker.sock:/var/run/docker.sock", "-v",
+            "qits-system-runner-state-3f2a9c1e:/var/lib/qits-system-runner", "-v",
+            "/sys/fs/cgroup:/qits/host-cgroup:ro", "--device", "/dev/kmsg:/dev/kmsg:r",
+            "--cap-add", "SYSLOG", "--mount", "type=volume,source=x,target=/x", "r/i:2");
+
+    assertEquals(
+        plain,
+        LifecycleArgv.runSuccessor(
+            Shapes.SYSTEM, "docker", "r1", "2", "r/i:2", without, List.of(), false),
+        "no device on the container and no probe: nothing a node without one would refuse");
+    assertEquals(
+        plain, LifecycleArgv.runSuccessor(Shapes.SYSTEM, "docker", "r1", "2", "r/i:2", without));
+    assertEquals(
+        withDevice,
+        LifecycleArgv.runSuccessor(
+            Shapes.SYSTEM, "docker", "r1", "2", "r/i:2", without, List.of(), true),
+        "the probe said the node can");
+    assertEquals(
+        withDevice,
+        LifecycleArgv.runSuccessor(Shapes.SYSTEM, "docker", "r1", "2", "r/i:2", with),
+        "the running container has it: carried without a probe");
+    assertEquals(
+        withDevice,
+        LifecycleArgv.runSuccessor(
+            Shapes.SYSTEM, "docker", "r1", "2", "r/i:2", with, List.of(), true),
+        "once, not twice");
+
+    List<String> create =
+        LifecycleArgv.createSuccessor(
+            Shapes.SYSTEM, "docker", "r1", "2", "r/i:2", without, List.of(), true);
+    assertEquals(withDevice.subList(3, withDevice.size()), create.subList(2, create.size()));
+    assertEquals(
+        plain.subList(3, plain.size()),
+        LifecycleArgv.createSuccessor(
+                Shapes.SYSTEM, "docker", "r1", "2", "r/i:2", without, List.of())
+            .subList(2, plain.size() - 1));
+  }
+
+  @Test
+  void aRunnerThatDoesNotReadTheKernelLogIsNeverGivenTheDevice() {
+    for (RunnerIdentity other : List.of(CI, Shapes.WORKSPACES, Toy.IDENTITY)) {
+      SelfSpec plain = self(Map.of());
+      SelfSpec withDevice =
+          new SelfSpec(
+              plain.id(),
+              plain.image(),
+              plain.env(),
+              plain.labels(),
+              plain.binds(),
+              plain.mounts(),
+              plain.restart(),
+              plain.network(),
+              true);
+      List<String> today = LifecycleArgv.runSuccessor(other, "docker", "r1", "2", "r/i:2", plain);
+      assertEquals(
+          today,
+          LifecycleArgv.runSuccessor(
+              other, "docker", "r1", "2", "r/i:2", withDevice, List.of(), true),
+          other.kind());
+      assertTrue(
+          today.stream().noneMatch(a -> a.contains("kmsg") || a.equals("--cap-add")),
+          today.toString());
+    }
+    List<String> helper =
+        LifecycleArgv.runDecommissioner(Shapes.SYSTEM, "docker", "r1", "sha256:i", null, List.of());
+    assertTrue(
+        helper.stream().noneMatch(a -> a.contains("kmsg")),
+        "the decommission helper needs the socket only: " + helper);
+  }
+
+  /**
+   * The probe is the successor's image in its version-printing mode, with exactly the two flags,
+   * on no network, removed by docker when it ends — the one {@code --rm} the toolkit renders.
+   */
+  @Test
+  void theKernelLogProbeRunsTheImagesVersionProbeWithTheTwoFlags() {
+    assertEquals(
+        List.of(
+            "docker", "run", "--rm", "--network", "none", "--device", "/dev/kmsg:/dev/kmsg:r",
+            "--cap-add", "SYSLOG", "-e", "QITS_SYSTEM_RUNNER_PRINT_VERSION=true", "r/i:2"),
+        LifecycleArgv.kernelLogProbe(Shapes.SYSTEM, "docker", "r/i:2"));
+    assertTrue(RunnerSettings.printsVersion("true"), "the value the image's probe accepts");
+    for (String bad : List.of("", "evil;rm", "-v", "a b")) {
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> LifecycleArgv.kernelLogProbe(Shapes.SYSTEM, "docker", bad),
+          bad);
+    }
+  }
+
+  private static SelfSpec systemSelf(List<String> binds, List<String> mounts, boolean kernelLog) {
+    return new SelfSpec(
+        "0123456789ab",
+        "sha256:old",
+        Map.of(),
+        Map.of("qits.system.runner.process", "r1", "qits.system.runner.version", "1"),
+        binds,
+        mounts,
+        "unless-stopped",
+        "default",
+        kernelLog);
+  }
+
   private static SelfSpec systemSelf(List<String> binds, List<String> mounts) {
     return new SelfSpec(
         "0123456789ab",
@@ -534,6 +664,7 @@ class LifecycleArgvTest {
         LifecycleArgv.createSuccessor(id, "docker", "r1", "2", "r/i:2", self, List.of()));
     every.put("joinSuccessor", LifecycleArgv.joinSuccessor("docker", "qits-private", "c1"));
     every.put("startSuccessor", LifecycleArgv.startSuccessor("docker", "c1"));
+    every.put("kernelLogProbe", LifecycleArgv.kernelLogProbe(id, "docker", "r/i:2"));
     every.put(
         "runDecommissioner",
         LifecycleArgv.runDecommissioner(
@@ -568,7 +699,8 @@ class LifecycleArgvTest {
             assertEquals("image", argv.get(argv.indexOf("prune") - 1), verb + ": " + argv);
           }
           assertFalse(argv.contains("system"), verb + ": " + argv);
-          assertFalse(argv.contains("--rm"), verb + ": " + argv);
+          // The one exception, qits-3206: an attached one-shot whose answer is its exit code.
+          assertEquals(verb.equals("kernelLogProbe"), argv.contains("--rm"), verb + ": " + argv);
           assertTrue(argv.stream().noneMatch(a -> a.startsWith("name=")), verb + ": " + argv);
           if (argv.size() > 2 && argv.get(1).equals("image") && argv.get(2).equals("rm")) {
             assertFalse(argv.contains("-f") || argv.contains("--force"), verb + ": " + argv);

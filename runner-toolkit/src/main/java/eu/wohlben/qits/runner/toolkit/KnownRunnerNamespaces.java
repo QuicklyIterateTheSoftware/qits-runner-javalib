@@ -82,5 +82,14 @@ public final class KnownRunnerNamespaces {
    */
   public static final List<Root> HOST_CGROUP_READERS = List.of(SYSTEM);
 
+  /**
+   * The kinds whose runner container reads the node's kernel log ({@link
+   * RunnerIdentity#readsKernelLog()}): only {@link #SYSTEM}, which ships the kernel's OOM-killer and
+   * segfault lines from {@code /dev/kmsg} to its target's bucket (qits-3206). Opt-in by kind like
+   * {@link #HOST_CGROUP_READERS}, and conditional on the host besides: the device is handed over
+   * only where the node has one, so a node without it still starts the runner.
+   */
+  public static final List<Root> KERNEL_LOG_READERS = List.of(SYSTEM);
+
   private KnownRunnerNamespaces() {}
 }

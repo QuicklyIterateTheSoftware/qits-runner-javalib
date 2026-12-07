@@ -271,6 +271,21 @@ class RunnerIdentityTest {
     assertFalse(Toy.IDENTITY.readsHostCgroup());
   }
 
+  /** qits-3206: the system runner, and no other kind, reads the node's kernel log. */
+  @Test
+  void onlyTheSystemRunnerReadsTheKernelLog() {
+    assertEquals(List.of(KnownRunnerNamespaces.SYSTEM), KnownRunnerNamespaces.KERNEL_LOG_READERS);
+    assertTrue(Shapes.SYSTEM.readsKernelLog());
+    for (KnownRunnerNamespaces.Root root : KnownRunnerNamespaces.ALL) {
+      RunnerIdentity shaped =
+          identity(root.kind(), root.envPrefix(), root.labelRoot(), root.namePrefix());
+      assertEquals(root == KnownRunnerNamespaces.SYSTEM, shaped.readsKernelLog(), root.kind());
+    }
+    assertFalse(Toy.IDENTITY.readsKernelLog());
+    assertEquals("/dev/kmsg:/dev/kmsg:r", RunnerIdentity.KERNEL_LOG_DEVICE);
+    assertEquals("SYSLOG", RunnerIdentity.KERNEL_LOG_CAPABILITY);
+  }
+
   @Test
   void noKnownNamespaceIsAPrefixOfAnother() {
     List<KnownRunnerNamespaces.Root> roots = KnownRunnerNamespaces.ALL;

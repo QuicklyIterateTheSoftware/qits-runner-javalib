@@ -30,14 +30,31 @@ import java.util.stream.Stream;
  *       and {@code .err} are the exit code, stdout and stderr ({@link #answer}). A more specific
  *       answer wins when there is one: {@code <key>+<last argument>}, the last argument with
  *       everything outside {@code [A-Za-z0-9._-]} made {@code _} — the object a call is about
- *       ({@link #answerFor}). {@code .sleep} makes the call hang that many seconds ({@link #hang}).
+ *       ({@link #answerFor}). {@code .sleep} makes the call hang that many seconds before it
+ *       answers ({@link #hang}); {@code .hold} keeps it open that many seconds after its output,
+ *       before it exits with its code ({@link #holdOpen}).
+ *   <li><b>{@code run --rm} has a key of its own</b>, {@code run-rm} (and {@code run-rm+<image>}),
+ *       so a suite scripts a one-shot probe apart from the detached {@code run -d} of the same
+ *       image — the kernel-log probe ({@code LifecycleArgv.kernelLogProbe}) apart from the
+ *       successor, say. A {@code run --rm} with no answer of its own falls back to {@code
+ *       run+<image>}, then {@code run}, as it answered before it had one.
  *   <li><b>Stateful</b>, when nothing is scripted for the call: a small model of containers and
  *       volumes with their labels. {@code run} creates a container (a taken name is docker's own
- *       conflict, exit 125), {@code rm} removes one, {@code ps} lists by exact {@code label=k=v} or
+ *       conflict, exit 125) — but an attached {@code run --rm} answers exit 0 and silence and
+ *       leaves none, as docker removes it when it ends — {@code rm} removes one, {@code ps} lists by exact {@code label=k=v} or
  *       {@code label=k} filters, and {@code volume create}/{@code ls}/{@code rm} do the same for
  *       volumes. Any other filter — a {@code name=} filter in particular — matches nothing, so a
  *       caller that relied on one finds out. Every other verb answers exit 0 and silence.
  * </ul>
+ *
+ * <p><b>An open stream</b>, such as {@code docker events}, is the scripted answer with a hold: its
+ * lines are printed at once and the call stays open for the hold, then ends with its code — or is
+ * killed first by its caller's deadline, as a stream that never ends would be. A stream that ends
+ * on its own is the same answer without the hold.
+ *
+ * <pre>
+ * docker.answer("events", 0, "{\"status\":\"oom\",\"id\":\"c1\"}\n", "").holdOpen("events", 30);
+ * </pre>
  *
  * <p>The state is what a suite with two runners on one node reads afterwards ({@link
  * #containers()}, {@link #volumes()}): what one runner removed, and what it left of the other's.
@@ -67,14 +84,23 @@ public final class FakeDocker {
       fi
       key="$1"
       case "$1" in image|network|volume) key="$1-$2";; esac
+      [ "$1" = run ] && [ "$2" = --rm ] && key="run-rm"
       for last in "$@"; do :; done
       obj=$(printf '%s' "$last" | tr -c 'A-Za-z0-9._-' '_')
+      scripted() { [ -f "$1.code" ] || [ -f "$1.out" ] || [ -f "$1.err" ]; }
       a="$dir/answers/$key+$obj"
-      [ -f "$a.code" ] || [ -f "$a.out" ] || [ -f "$a.err" ] || a="$dir/answers/$key"
+      scripted "$a" || a="$dir/answers/$key"
+      # A `run --rm` scripted as nothing of its own answers as any `run` does, as it did before it
+      # had a key of its own.
+      if [ "$key" = run-rm ] && ! scripted "$a" && [ ! -f "$a.sleep" ]; then
+        a="$dir/answers/run+$obj"
+        scripted "$a" || a="$dir/answers/run"
+      fi
       [ -f "$a.sleep" ] && sleep "$(cat "$a.sleep")"
-      if [ -f "$a.code" ] || [ -f "$a.out" ] || [ -f "$a.err" ]; then
+      if scripted "$a"; then
         [ -f "$a.out" ] && cat "$a.out"
         [ -f "$a.err" ] && cat "$a.err" >&2
+        [ -f "$a.hold" ] && sleep "$(cat "$a.hold")"
         code=0
         [ -f "$a.code" ] && code=$(cat "$a.code")
         exit "$code"
@@ -148,6 +174,8 @@ public final class FakeDocker {
       case "$1" in
         run)
           shift
+          # An attached `run --rm` is gone when it returns: it leaves nothing in the model.
+          [ "$1" = --rm ] && exit 0
           name=""
           prev=""
           for arg in "$@"; do
@@ -279,6 +307,16 @@ public final class FakeDocker {
   /** Make {@code key} hang {@code seconds} before it answers, for a deadline. */
   public FakeDocker hang(String key, int seconds) throws IOException {
     Files.writeString(dir.resolve("answers").resolve(key + ".sleep"), String.valueOf(seconds));
+    return this;
+  }
+
+  /**
+   * Keep {@code key}'s scripted call open {@code seconds} after it has printed its answer, before it
+   * exits with its code — an open stream such as {@code docker events}. Only a scripted answer
+   * ({@link #answer}, {@link #answerFor}) is held; the key is the same.
+   */
+  public FakeDocker holdOpen(String key, int seconds) throws IOException {
+    Files.writeString(dir.resolve("answers").resolve(key + ".hold"), String.valueOf(seconds));
     return this;
   }
 

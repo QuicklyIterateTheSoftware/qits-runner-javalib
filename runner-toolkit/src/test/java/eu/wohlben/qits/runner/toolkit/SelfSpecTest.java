@@ -1,7 +1,9 @@
 package eu.wohlben.qits.runner.toolkit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
 import java.util.Map;
@@ -158,6 +160,42 @@ class SelfSpecTest {
             "type=bind,source=/srv/ca.pem,target=/ca.pem"),
         spec.mounts());
     assertEquals("on-failure:5", spec.restart());
+  }
+
+  /**
+   * qits-3206: whether the running container was handed the node's kernel log, read off {@code
+   * HostConfig.Devices} as defensively as every other field — absent, null, not an array, another
+   * device, or {@code /dev/kmsg} by its host path.
+   */
+  @Test
+  void theKernelLogIsReadOffHostConfigDevicesByItsHostPath() {
+    String absent = "";
+    String nullDevices = ",\"Devices\":null";
+    String notAnArray = ",\"Devices\":\"/dev/kmsg\"";
+    String other =
+        ",\"Devices\":[{\"PathOnHost\":\"/dev/fuse\",\"PathInContainer\":\"/dev/fuse\","
+            + "\"CgroupPermissions\":\"rwm\"},\"junk\",null,{\"PathInContainer\":\"/dev/kmsg\"}]";
+    String kmsg =
+        ",\"Devices\":[{\"PathOnHost\":\"/dev/fuse\",\"PathInContainer\":\"/dev/fuse\","
+            + "\"CgroupPermissions\":\"rwm\"},{\"PathOnHost\":\"/dev/kmsg\","
+            + "\"PathInContainer\":\"/dev/kmsg\",\"CgroupPermissions\":\"r\"}]";
+    for (String devices : List.of(absent, nullDevices, notAnArray, other)) {
+      assertFalse(withDevices(devices).kernelLog(), devices);
+    }
+    assertTrue(withDevices(kmsg).kernelLog());
+    assertFalse(SelfSpec.parse("[{\"Id\":\"x\"}]", IMAGE).kernelLog(), "no HostConfig at all");
+    assertFalse(
+        new SelfSpec("i", "img", Map.of(), Map.of(), List.of(), List.of(), "no", "").kernelLog(),
+        "the constructor before qits-3206 is a container without it");
+  }
+
+  private static SelfSpec withDevices(String devices) {
+    return SelfSpec.parse(
+        "[{\"Id\":\"abc\",\"Image\":\"sha256:old\",\"Config\":{\"Env\":[],\"Labels\":{}},"
+            + "\"HostConfig\":{\"Binds\":[],\"NetworkMode\":\"default\""
+            + devices
+            + "}}]",
+        IMAGE);
   }
 
   @Test

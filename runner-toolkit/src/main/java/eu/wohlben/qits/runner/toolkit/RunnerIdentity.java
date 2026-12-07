@@ -83,6 +83,22 @@ public record RunnerIdentity(
   /** The read-only bind, as {@code -v} and {@code HostConfig.Binds} both spell it. */
   public static final String HOST_CGROUP_BIND = "/sys/fs/cgroup:" + HOST_CGROUP + ":ro";
 
+  /**
+   * The node's kernel log, as a runner that {@link #readsKernelLog()} reads it inside its container
+   * (qits-3206) — the same path on both sides. Declared here for the same reason as {@link
+   * #HOST_CGROUP}: the install package refers to nothing beyond this class.
+   */
+  public static final String KERNEL_LOG = "/dev/kmsg";
+
+  /** The device as {@code --device} takes it: the same path inside, read-only. */
+  public static final String KERNEL_LOG_DEVICE = KERNEL_LOG + ":" + KERNEL_LOG + ":r";
+
+  /**
+   * The capability reading {@link #KERNEL_LOG} needs: with {@code kernel.dmesg_restrict} set, as
+   * many distributions ship it, an open of {@code /dev/kmsg} without {@code CAP_SYSLOG} is refused.
+   */
+  public static final String KERNEL_LOG_CAPABILITY = "SYSLOG";
+
   /** The label root qits-containers-service owns; no runner's may be it or sit under it. */
   static final String CONTAINERS_LABEL_ROOT = "qits.containers";
 
@@ -272,6 +288,26 @@ public record RunnerIdentity(
    */
   public boolean readsHostCgroup() {
     for (KnownRunnerNamespaces.Root root : KnownRunnerNamespaces.HOST_CGROUP_READERS) {
+      if (root.matches(this)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Whether this runner's container is handed the node's kernel log — {@code --device} {@link
+   * #KERNEL_LOG_DEVICE} and {@code --cap-add} {@link #KERNEL_LOG_CAPABILITY} — where the node has
+   * one. {@link KnownRunnerNamespaces#KERNEL_LOG_READERS} lists the kinds that are, by their roots
+   * (qits-3206: the system runner ships kernel OOM and segfault lines to observability). Unlike
+   * {@link #readsHostCgroup()} the flags depend on the host as well as the kind, because {@code
+   * docker run --device /dev/kmsg} fails outright on a node without the device — an LXC container
+   * often has none — and a runner start must never fail on it: the install script asks {@code [ -c
+   * /dev/kmsg ]} on the host, and a self-update keeps them when the running container has the device
+   * or a probe just showed the node can give it.
+   */
+  public boolean readsKernelLog() {
+    for (KnownRunnerNamespaces.Root root : KnownRunnerNamespaces.KERNEL_LOG_READERS) {
       if (root.matches(this)) {
         return true;
       }

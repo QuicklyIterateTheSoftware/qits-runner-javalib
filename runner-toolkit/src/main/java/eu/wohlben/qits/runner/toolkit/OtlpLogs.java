@@ -2,6 +2,8 @@ package eu.wohlben.qits.runner.toolkit;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -24,8 +26,35 @@ final class OtlpLogs {
 
   private OtlpLogs() {}
 
-  /** One log line, as the handler captured it. */
-  record Entry(long epochNanos, int severityNumber, String severityText, String body, String logger) {}
+  /**
+   * One log record: a line the handler captured, or a node record a domain shipped ({@link
+   * NodeRecord}).
+   *
+   * @param logger written as the {@link #LOGGER_ATTRIBUTE} record attribute; null or empty writes
+   *     none
+   * @param attributes further record attributes, written after the logger's in this map's order;
+   *     empty for a log line, so its encoding is exactly what it was before attributes existed
+   */
+  record Entry(
+      long epochNanos,
+      int severityNumber,
+      String severityText,
+      String body,
+      String logger,
+      Map<String, String> attributes) {
+
+    Entry {
+      attributes =
+          attributes == null || attributes.isEmpty()
+              ? Map.of()
+              : Collections.unmodifiableMap(new LinkedHashMap<>(attributes));
+    }
+
+    /** A log line: the logger and no other attribute. */
+    Entry(long epochNanos, int severityNumber, String severityText, String body, String logger) {
+      this(epochNanos, severityNumber, severityText, body, logger, Map.of());
+    }
+  }
 
   // Field numbers, from opentelemetry-proto. Wire types: 0 varint, 1 fixed64, 2 length-delimited.
   private static final int REQUEST_RESOURCE_LOGS = 1;
@@ -67,6 +96,7 @@ final class OtlpLogs {
       if (e.logger() != null && !e.logger().isEmpty()) {
         record.message(RECORD_ATTRIBUTES, keyValue(LOGGER_ATTRIBUTE, e.logger()));
       }
+      e.attributes().forEach((k, v) -> record.message(RECORD_ATTRIBUTES, keyValue(k, v)));
       record.fixed64(RECORD_OBSERVED_TIME_UNIX_NANO, e.epochNanos());
       scopeLogs.message(SCOPE_LOGS_LOG_RECORDS, record);
     }

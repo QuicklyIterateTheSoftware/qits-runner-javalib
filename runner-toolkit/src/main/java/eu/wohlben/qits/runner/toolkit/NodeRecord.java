@@ -24,7 +24,8 @@ import java.util.Objects;
  * @param attributes the record's attributes, in this order, after none of the runner log's own;
  *     null is none, a null value is empty
  */
-public record NodeRecord(long epochNanos, Level level, String body, Map<String, String> attributes) {
+public record NodeRecord(
+    long epochNanos, Level level, String body, Map<String, String> attributes) {
 
   /** How loud a node record is — never ERROR, see the type's javadoc. */
   public enum Level {

@@ -128,7 +128,7 @@ public record SelfSpec(
         hasKernelLog(hostConfig == null ? null : hostConfig.getValue("Devices")));
   }
 
-  /** Whether one of {@code HostConfig.Devices} maps the host's {@link RunnerIdentity#KERNEL_LOG}. */
+  /** Whether one of {@code HostConfig.Devices} maps the host's {@code /dev/kmsg}. */
   private static boolean hasKernelLog(Object devices) {
     if (!(devices instanceof JsonArray list)) {
       return false;

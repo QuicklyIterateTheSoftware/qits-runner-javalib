@@ -30,13 +30,13 @@ import java.util.regex.Pattern;
  *
  * <p><b>What is not here, on purpose.</b> No {@code --rm}: a self-removing container races the
  * diagnosis — with one exception, {@link #kernelLogProbe}, whose whole diagnosis is its exit code
- * and stderr, answered by the attached run itself (qits-3206). No {@code name=} filter: docker matches it as a substring, so it could select a
- * neighbour's container; every listing is an exact {@code label=} filter. No {@code -f} on {@code
- * image rm} and no {@code -a} on a prune: docker refusing an image a container still uses is the
- * belt that keeps a co-located runner's stopped containers safe. No {@code system}, {@code volume}
- * or {@code container prune}: the node holds other runners' and other people's things. And no
- * named {@code volume rm} or {@code network rm} on a name that does not start with {@code
- * <namePrefix>-} ({@link #volumeRm}, {@link #teardown}).
+ * and stderr, answered by the attached run itself (qits-3206). No {@code name=} filter: docker
+ * matches it as a substring, so it could select a neighbour's container; every listing is an exact
+ * {@code label=} filter. No {@code -f} on {@code image rm} and no {@code -a} on a prune: docker
+ * refusing an image a container still uses is the belt that keeps a co-located runner's stopped
+ * containers safe. No {@code system}, {@code volume} or {@code container prune}: the node holds
+ * other runners' and other people's things. And no named {@code volume rm} or {@code network rm} on
+ * a name that does not start with {@code <namePrefix>-} ({@link #volumeRm}, {@link #teardown}).
  */
 public final class LifecycleArgv {
 
@@ -313,8 +313,8 @@ public final class LifecycleArgv {
 
   /**
    * {@link #createSuccessor(RunnerIdentity, String, String, String, String, SelfSpec, List)}, with
-   * the kernel log as {@link #runSuccessor(RunnerIdentity, String, String, String, String, SelfSpec,
-   * List, boolean)} decides it.
+   * the kernel log as {@link #runSuccessor(RunnerIdentity, String, String, String, String,
+   * SelfSpec, List, boolean)} decides it.
    */
   public static List<String> createSuccessor(
       RunnerIdentity identity,

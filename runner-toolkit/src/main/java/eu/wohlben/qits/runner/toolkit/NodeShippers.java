@@ -25,7 +25,8 @@ final class NodeShippers {
   static final Pattern SERVICE_NAME = Pattern.compile("[a-z0-9][a-z0-9-]{0,99}");
 
   /** The resource keys the toolkit writes; a caller's resource may not override one. */
-  static final Set<String> OWN_KEYS = Set.of("service.name", "service.version", "host.arch", "os.type");
+  static final Set<String> OWN_KEYS =
+      Set.of("service.name", "service.version", "host.arch", "os.type");
 
   private record Shipper(Map<String, String> resource, NodeRecords records) {}
 

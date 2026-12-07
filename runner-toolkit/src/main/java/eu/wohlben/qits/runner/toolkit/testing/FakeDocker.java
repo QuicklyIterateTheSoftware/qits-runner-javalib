@@ -41,10 +41,11 @@ import java.util.stream.Stream;
  *   <li><b>Stateful</b>, when nothing is scripted for the call: a small model of containers and
  *       volumes with their labels. {@code run} creates a container (a taken name is docker's own
  *       conflict, exit 125) — but an attached {@code run --rm} answers exit 0 and silence and
- *       leaves none, as docker removes it when it ends — {@code rm} removes one, {@code ps} lists by exact {@code label=k=v} or
- *       {@code label=k} filters, and {@code volume create}/{@code ls}/{@code rm} do the same for
- *       volumes. Any other filter — a {@code name=} filter in particular — matches nothing, so a
- *       caller that relied on one finds out. Every other verb answers exit 0 and silence.
+ *       leaves none, as docker removes it when it ends — {@code rm} removes one, {@code ps} lists
+ *       by exact {@code label=k=v} or {@code label=k} filters, and {@code volume create}/{@code
+ *       ls}/{@code rm} do the same for volumes. Any other filter — a {@code name=} filter in
+ *       particular — matches nothing, so a caller that relied on one finds out. Every other verb
+ *       answers exit 0 and silence.
  * </ul>
  *
  * <p><b>An open stream</b>, such as {@code docker events}, is the scripted answer with a hold: its
@@ -311,8 +312,8 @@ public final class FakeDocker {
   }
 
   /**
-   * Keep {@code key}'s scripted call open {@code seconds} after it has printed its answer, before it
-   * exits with its code — an open stream such as {@code docker events}. Only a scripted answer
+   * Keep {@code key}'s scripted call open {@code seconds} after it has printed its answer, before
+   * it exits with its code — an open stream such as {@code docker events}. Only a scripted answer
    * ({@link #answer}, {@link #answerFor}) is held; the key is the same.
    */
   public FakeDocker holdOpen(String key, int seconds) throws IOException {

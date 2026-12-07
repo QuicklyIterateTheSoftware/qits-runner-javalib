@@ -40,7 +40,7 @@ final class OtlpShipper {
     /** Shipping began, to {@code url}. */
     void started(String url);
 
-    /** A batch of {@code count} could not be shipped, and the last one could: from now on failing. */
+    /** A batch of {@code count} could not be shipped where the last one could: now failing. */
     void failing(int count, String url, String problem);
 
     /** A batch was shipped after a failing one. */

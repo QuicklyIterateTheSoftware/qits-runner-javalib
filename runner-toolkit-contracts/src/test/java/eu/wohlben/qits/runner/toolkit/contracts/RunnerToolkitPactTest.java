@@ -48,7 +48,7 @@ class RunnerToolkitPactTest {
       GoldenMasters.at("fixture-golden-masters/observability/", "qits-observability-service", "qits-observability");
 
   static final GoldenMasters FIXTURE_WORKSPACES =
-      GoldenMasters.at("fixture-golden-masters/workspaces/", "qits-workspaces-service", "qits-workspaces");
+      GoldenMasters.at("fixture-golden-masters/workspaces/", "qits-workspaces-goservice", "qits-workspaces");
 
   static final GoldenMasters FIXTURE_PROJECTS =
       GoldenMasters.at("fixture-golden-masters/projects/", "qits-projects-service", "qits-projects");
@@ -128,7 +128,7 @@ class RunnerToolkitPactTest {
         List.of(
             SELFTEST + "_qits-runner-javalib_qits-idp-service.json",
             SELFTEST + "_qits-runner-javalib_qits-observability-service.json",
-            SELFTEST + "_qits-runner-javalib_qits-workspaces-service.json"),
+            SELFTEST + "_qits-runner-javalib_qits-workspaces-goservice.json"),
         pacts.stream().map(ConsumerPact::file).toList());
     for (ConsumerPact pact : pacts) {
       assertEquals(RunnerToolkitPact.VIA, pact.via().orElseThrow());

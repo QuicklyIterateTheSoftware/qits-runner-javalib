@@ -63,7 +63,7 @@ public final class RunnerToolkitPact {
 
   /** qits-workspaces-runner-daemon's register host; its golden masters are the daemon's to pin. */
   public static final GoldenMasters WORKSPACES =
-      GoldenMasters.of("qits-workspaces-service", "qits-workspaces");
+      GoldenMasters.of("qits-workspaces-goservice", "qits-workspaces");
 
   /** qits-projects-desk-runner-daemon's register host; its golden masters are the daemon's to pin. */
   public static final GoldenMasters PROJECTS =

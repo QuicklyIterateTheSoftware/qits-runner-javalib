@@ -11,6 +11,7 @@ import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.http.WebSocket;
 import io.vertx.core.http.WebSocketClient;
+import io.vertx.core.http.WebSocketClientOptions;
 import io.vertx.core.http.WebSocketConnectOptions;
 import io.vertx.core.json.JsonObject;
 import java.net.URI;
@@ -57,11 +58,38 @@ import org.jboss.logging.Logger;
  * <p>Frames are decoded through the runner's {@link RunnerCodec}: lifecycle and domain alike. An
  * undecodable or unknown frame is dropped and logged, never fatal.
  *
+ * <p><b>A receive error closes the socket</b> (qits-3371). Vert.x drops a message larger than its
+ * limit, keeps the connection open and tells only the exception handler. Such a socket looks
+ * healthy and hears nothing: on 2026-12-08 a runner missed every {@code estate} for hours and
+ * started no lease. So the socket logs the error at WARN, with the limit, and closes; the close
+ * handler reconnects as after any other lost connection.
+ *
  * @param <D> the runner's own sealed message set
  */
 public final class ControlSocket<D extends RunnerMessage> {
 
   private static final Logger LOG = Logger.getLogger(ControlSocket.class);
+
+  /**
+   * The largest text message the runner takes, 16 MiB. Vert.x's default is 256 KiB, and the host's
+   * {@code estate} (every lease that is not ENDED, each with its full spec) grew past it on a busy
+   * target. 16 MiB is far above any estate seen, and still small next to a runner's heap.
+   *
+   * <p>The frame size stays at Vert.x's 64 KiB default on purpose. The host splits a large message
+   * into frames of its own frame size (64 KiB, also the default), and this client splits what it
+   * sends by the same setting. A larger value here would make the runner send frames over 64 KiB,
+   * which the host refuses.
+   */
+  static final int MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
+
+  /** At most one receive-error WARN in this time, so a storm of errors cannot flood the log. */
+  static final long RECEIVE_ERROR_LOG_MILLIS = 60_000;
+
+  /** RFC 6455: the message was too big to process. */
+  private static final short CLOSE_TOO_BIG = 1009;
+
+  /** RFC 6455: an error stopped the endpoint from handling the message. */
+  private static final short CLOSE_UNEXPECTED = 1011;
 
   /** What the socket tells its owner. */
   public interface Listener {
@@ -117,6 +145,11 @@ public final class ControlSocket<D extends RunnerMessage> {
 
   private int refusals;
 
+  /** When the last receive-error WARN was written (0 for never), and how many came since. */
+  private long receiveErrorLoggedMillis;
+
+  private int receiveErrorsUnlogged;
+
   /**
    * @param who how the runner names itself in the log ({@link RunnerIdentity#logName()})
    */
@@ -139,7 +172,7 @@ public final class ControlSocket<D extends RunnerMessage> {
 
   /** Begin dialling. Returns at once; sessions are reported to the listener. */
   public void start() {
-    client = vertx.createWebSocketClient();
+    client = vertx.createWebSocketClient(clientOptions());
     if (timing.heartbeatMillis() > 0) {
       heartbeatTimer = vertx.setPeriodic(timing.heartbeatMillis(), id -> heartbeat());
     }
@@ -234,7 +267,7 @@ public final class ControlSocket<D extends RunnerMessage> {
     refusals = 0;
     socketContext = vertx.getOrCreateContext();
     ws.textMessageHandler(this::onFrame);
-    ws.exceptionHandler(t -> LOG.debugf("%s control socket error: %s", who, t.getMessage()));
+    ws.exceptionHandler(t -> onReceiveError(ws, t));
     ws.closeHandler(
         v -> {
           socket = null;
@@ -251,6 +284,36 @@ public final class ControlSocket<D extends RunnerMessage> {
         });
     socket = ws;
     listener.onConnected();
+  }
+
+  /**
+   * An error on an open socket: most often a message over {@link #MAX_MESSAGE_BYTES}, which Vert.x
+   * has already dropped. Close the socket, so the close handler reconnects; never leave it open and
+   * deaf (see the class javadoc).
+   */
+  private void onReceiveError(WebSocket ws, Throwable t) {
+    String error = String.valueOf(t.getMessage());
+    long now = System.currentTimeMillis();
+    boolean due =
+        receiveErrorLoggedMillis == 0 || now - receiveErrorLoggedMillis >= RECEIVE_ERROR_LOG_MILLIS;
+    if (due) {
+      LOG.warnf(
+          "%s control socket failed to receive (%s: %s; the message limit is %d bytes); closing"
+              + " it to reconnect (%d more such errors since the last of these lines)",
+          who, t.getClass().getSimpleName(), error, MAX_MESSAGE_BYTES, receiveErrorsUnlogged);
+      receiveErrorLoggedMillis = now;
+      receiveErrorsUnlogged = 0;
+    } else {
+      receiveErrorsUnlogged++;
+    }
+    if (!ws.isClosed()) {
+      boolean tooBig = error.contains("max message size");
+      ws.close(tooBig ? CLOSE_TOO_BIG : CLOSE_UNEXPECTED, tooBig ? "message too big" : "error");
+    }
+  }
+
+  static WebSocketClientOptions clientOptions() {
+    return new WebSocketClientOptions().setMaxMessageSize(MAX_MESSAGE_BYTES);
   }
 
   private void onFrame(String json) {

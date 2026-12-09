@@ -17,6 +17,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * The fake docker the suites stand on, driven through the production seam — the session's
@@ -213,5 +215,79 @@ class FakeDockerTest {
         new RunnerDocker(Toy.IDENTITY, ending.binary(), T)
             .run(List.of(ending.binary(), "events"));
     assertEquals("{\"status\":\"start\"}", ended.stdout().strip(), "without a hold it ends");
+  }
+
+  /**
+   * Calls made at the same time each come back whole (qits-3664): a record is appended with one
+   * write, so a short call can never land between the lines of a many-line argument, or inside one
+   * line longer than a write buffer, and be read as part of it. Run under {@code sh} and under
+   * {@code bash}: bash's {@code printf} writes such a record in pieces, the way the fake once did.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"sh", "bash"})
+  void callsMadeInParallelAreEachReadBackWhole(String shell) throws Exception {
+    org.junit.jupiter.api.Assumptions.assumeTrue(
+        java.util.stream.Stream.of(System.getenv("PATH").split(":"))
+            .anyMatch(d -> java.nio.file.Files.isExecutable(Path.of(d, shell))),
+        shell + " is on the PATH");
+    FakeDocker docker = new FakeDocker(dir);
+    String script =
+        java.util.stream.IntStream.range(0, 200)
+            .mapToObj(i -> "line " + i + " of a first-run script")
+            .collect(java.util.stream.Collectors.joining("\n"));
+    String long_ = "x".repeat(20_000);
+    String fake = docker.binary();
+    int each = 40;
+    java.util.concurrent.ExecutorService pool =
+        java.util.concurrent.Executors.newFixedThreadPool(4);
+    try {
+      List<java.util.concurrent.Future<?>> calls =
+          List.of(
+              pool.submit(() -> call(each, "mine", shell, fake, "run", "--rm", "-c", script)),
+              pool.submit(() -> call(each, null, shell, fake, "inspect", "--format", long_, "c1")),
+              pool.submit(() -> call(each, "mine", shell, fake, "ps", "-a")),
+              pool.submit(() -> call(each, null, shell, fake, "version")));
+      for (java.util.concurrent.Future<?> f : calls) {
+        f.get();
+      }
+    } finally {
+      pool.shutdownNow();
+    }
+
+    List<List<String>> seen = docker.calls();
+    assertEquals(4 * each, seen.size(), "every call is one record");
+    for (List<String> call : seen) {
+      assertEquals(
+          switch (call.getFirst()) {
+            case "run" -> List.of("run", "--rm", "-c", script);
+            case "inspect" -> List.of("inspect", "--format", long_, "c1");
+            case "ps" -> List.of("ps", "-a");
+            default -> List.of("version");
+          },
+          call);
+    }
+    List<List<String>> byMine = docker.callsBy("mine");
+    assertEquals(2 * each, byMine.size(), "every call by the caller is one record");
+    assertTrue(
+        byMine.stream()
+            .allMatch(
+                c ->
+                    c.equals(List.of("run", "--rm", "-c", script))
+                        || c.equals(List.of("ps", "-a"))),
+        "the caller's own record holds only its own calls");
+  }
+
+  /** {@code argv} run {@code times} over, as {@code caller} when one is named. */
+  private static Void call(int times, String caller, String... argv) throws Exception {
+    for (int i = 0; i < times; i++) {
+      ProcessBuilder pb = new ProcessBuilder(argv).redirectErrorStream(true);
+      if (caller != null) {
+        pb.environment().put("FAKE_DOCKER_CALLER", caller);
+      }
+      Process p = pb.start();
+      p.getInputStream().readAllBytes();
+      assertEquals(0, p.waitFor(), argv[2]);
+    }
+    return null;
   }
 }

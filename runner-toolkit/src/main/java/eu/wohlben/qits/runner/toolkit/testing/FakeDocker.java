@@ -21,8 +21,9 @@ import java.util.stream.Stream;
  * fork docker. So the seam under test is the real one.
  *
  * <p><b>It records every invocation</b> (one record per call, one field per argv element, separated
- * by ASCII unit/record separators so an argument holding a newline survives the round trip), and
- * answers in one of two ways:
+ * by ASCII unit/record separators so an argument holding a newline survives the round trip), each
+ * record appended with a single {@code write(2)} so calls made in parallel never mix, however many
+ * lines or bytes a record holds; and it answers in one of two ways:
  *
  * <ul>
  *   <li><b>Scripted</b>, from files: the answer key is the first argument, or the first two for
@@ -74,13 +75,24 @@ public final class FakeDocker {
       """
       #!/bin/sh
       dir=$(dirname "$0")
-      # One record, written with one printf, so two callers on one node never interleave fields.
+      # one_write <log> <record>: appends the record with ONE write(2), so a call made at the same
+      # time can never land inside it and be read back as part of this one (qits-3664). printf, or
+      # cat, may write a many-line or long record in pieces; here it is staged in a file of this
+      # call's own and copied by one dd read and one dd write of exactly its size, which O_APPEND
+      # makes atomic on Linux whatever the size.
+      one_write() {
+        staged="$dir/.record.$$"
+        printf '%s' "$2" > "$staged"
+        dd if="$staged" bs="$(($(wc -c < "$staged")))" count=1 2>/dev/null >> "$1"
+        rm -f "$staged"
+      }
       record=$(for a in "$@"; do printf '%s\\037' "$a"; done; printf '\\036')
-      printf '%s' "$record" >> "$dir/calls.log"
-      [ -n "$FAKE_DOCKER_CALLER" ] && printf '%s' "$record" >> "$dir/calls-$FAKE_DOCKER_CALLER.log"
+      one_write "$dir/calls.log" "$record"
+      [ -n "$FAKE_DOCKER_CALLER" ] && one_write "$dir/calls-$FAKE_DOCKER_CALLER.log" "$record"
       if [ "$1" = "--config" ]; then
-        { stat -c '%a' "$2" "$2/config.json" | tr '\\n' ' '; printf '\\037'; \\
-          cat "$2/config.json"; printf '\\036'; } >> "$dir/configs.log"
+        found=$(stat -c '%a' "$2" "$2/config.json" | tr '\\n' ' '; printf '\\037'; \\
+          cat "$2/config.json"; printf '\\036')
+        one_write "$dir/configs.log" "$found"
         shift 2
       fi
       key="$1"

@@ -24,7 +24,7 @@
          classpath of either published jar (AGENTS.md). -->
     <groupId>eu.wohlben.qits</groupId>
     <artifactId>qits-runner</artifactId>
-    <version>2026.1210.172530</version>
+    <version>2026.1211.4840</version>
     <packaging>pom</packaging>
     <name>qits-runner</name>
 
